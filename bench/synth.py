@@ -258,7 +258,7 @@ def render(plan: Plan, spec: RenderSpec) -> tuple[np.ndarray, np.ndarray]:
             hinge, leaf, closed = door_symbol(wall, o)
             d.line([P(hinge), P(leaf)], fill=0, width=thin)
             hx, hy = P(hinge)
-            r = o.width * k
+            r = math.dist(hinge, leaf) * k
             a0 = math.degrees(math.atan2(P(leaf)[1] - hy, P(leaf)[0] - hx))
             a1 = math.degrees(math.atan2(P(closed)[1] - hy, P(closed)[0] - hx))
             if (a1 - a0) % 360 > 180:

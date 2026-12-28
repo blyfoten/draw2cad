@@ -22,14 +22,14 @@ from mcp.server.stdio import stdio_server
 from draw2cad.agent import SYSTEM, TOOLS, Session, run_tool
 from draw2cad.feedback import FeedbackLog
 
-CHANGES = {"run_conversion", "edit_plan", "finish"}
+CHANGES = {"run_conversion", "edit_plan", "report_issue", "finish"}
 
 
 def save_state(session: Session, state_dir: Path) -> None:
     tmp = state_dir / "state.pkl.tmp"
     with open(tmp, "wb") as f:
         pickle.dump({"result": session.result, "params": session.params, "user_scale": session.user_scale,
-                     "runs": session.runs, "done": session.done}, f)
+                     "runs": session.runs, "done": session.done, "issues": session.issues}, f)
     os.replace(tmp, state_dir / "state.pkl")  # atomic: readers never see half a file
 
 
@@ -67,11 +67,12 @@ def main() -> None:
     ap.add_argument("--state", type=Path, required=True)
     ap.add_argument("--feedback", type=Path, help="folder for issue reports and fix crops (feedback.py)")
     ap.add_argument("--drawing", default="drawing", help="drawing name for the feedback log")
+    ap.add_argument("--backend", default="mcp", help="backend name for the feedback log")
     args = ap.parse_args()
     with open(args.prepared, "rb") as f:
         session = Session(pickle.load(f))
     if args.feedback:
-        session.feedback = FeedbackLog(args.drawing, "claude-code", folder=args.feedback)
+        session.feedback = FeedbackLog(args.drawing, args.backend, folder=args.feedback)
     args.state.mkdir(parents=True, exist_ok=True)
     server = build_server(session, args.state)
 

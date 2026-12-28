@@ -24,7 +24,7 @@ from pathlib import Path
 
 from draw2cad.agent import MODEL, SYSTEM, TOOLS, Event, Session
 from draw2cad.convert import Prepared
-from draw2cad.feedback import FeedbackLog
+from draw2cad.feedback import FeedbackLog, build_report, write_run_report
 
 TIME_LIMIT_S = 20 * 60
 
@@ -75,7 +75,7 @@ def run_agent_claude_code(prep: Prepared, on_event: Event | None = None, session
     config = {"mcpServers": {"draw2cad": {
         "command": sys.executable,
         "args": ["-m", "draw2cad.mcp_server", "--prepared", str(work / "prep.pkl"), "--state", str(state_dir),
-                 "--feedback", str(fb_dir), "--drawing", drawing]}}}
+                 "--feedback", str(fb_dir), "--drawing", drawing, "--backend", "claude-code"]}}}
     (work / "mcp.json").write_text(json.dumps(config), encoding="utf-8")
 
     page = prep.page
@@ -109,6 +109,7 @@ def run_agent_claude_code(prep: Prepared, on_event: Event | None = None, session
         seen["mtime"] = m
         session.result, session.params, session.user_scale = st["result"], st["params"], st["user_scale"]
         session.runs, session.done = st["runs"], st["done"]
+        session.issues = st.get("issues", [])
         return True
 
     proc = subprocess.Popen(cmd, cwd=work, env=_child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -157,8 +158,13 @@ def run_agent_claude_code(prep: Prepared, on_event: Event | None = None, session
     FeedbackLog(drawing, "claude-code", folder=fb_dir).write(
         {"event": "usage", "backend": "claude-code", "usage": final.get("usage", {}),
          "duration_s": round(final.get("duration_ms", 0) / 1000), "turns": final.get("num_turns")})
+    write_run_report(fb_dir)
+    build_report(fb_dir.parent)
     emit({"type": "done", "summary": (session.done or {}).get("summary", final.get("result") or "Stopped."),
-          "quality": (session.done or {}).get("quality", "unknown"), "usage": final.get("usage", {}),
+          "quality": (session.done or {}).get("quality", "unknown"),
+          "tool_feedback": (session.done or {}).get("tool_feedback"),
+          "issues": list(session.issues),
+          "usage": final.get("usage", {}),
           "cost_usd": None, "backend": "claude-code"})
     shutil.rmtree(work, ignore_errors=True)
     return session

@@ -62,6 +62,72 @@ def _long_lines(clean: np.ndarray, horizontal: bool, min_len: int) -> list[tuple
     return out
 
 
+def from_dimension_chains(words: list[Word]) -> tuple[float | None, float | None, list[str], list[int]]:
+    """mm/px per axis from the spacing of consecutive numbers in a dimension chain.
+
+    Adjacent labels v_i, v_{i+1} sit at the midpoints of adjacent chain segments, so their centre
+    spacing equals (v_i + v_{i+1}) / 2 mm. Unlike `from_dimension_lines`, this does not depend on
+    the dimension line surviving scan degradation unbroken.
+    """
+    notes: list[str] = []
+    result: list[float | None] = []
+    counts: list[int] = []
+    for horizontal in (True, False):
+        items = []
+        for w in words:
+            v = parse_mm(w.text)
+            if v is None or v < 400 or w.vertical == horizontal:
+                continue
+            cx, cy = w.center
+            along, across = (cx, cy) if horizontal else (cy, cx)
+            items.append((across, along, v, w.size))
+        if len(items) < 2:
+            result.append(None)
+            counts.append(0)
+            continue
+        items.sort(key=lambda it: it[0])
+        # Group into collinear rows/columns (same across-coordinate within ~0.8 * text height).
+        rows: list[list[tuple[float, float, int, float]]] = []
+        for it in items:
+            tol = max(10.0, 0.9 * it[3])
+            if rows and abs(it[0] - rows[-1][-1][0]) <= tol:
+                rows[-1].append(it)
+            else:
+                rows.append([it])
+        cands: list[float] = []
+        for row in rows:
+            if len(row) < 2:
+                continue
+            row.sort(key=lambda it: it[1])
+            for a, b in zip(row, row[1:]):
+                dp = b[1] - a[1]
+                if dp < max(20.0, 1.5 * max(a[3], b[3])):
+                    continue
+                r = 0.5 * (a[2] + b[2]) / dp
+                if plausible(r, words):
+                    cands.append(r)
+        if not cands:
+            result.append(None)
+            counts.append(0)
+            continue
+        # Consensus cluster within 3.5% (handles occasional stray numbers on the same line).
+        best_cluster: list[float] = []
+        for c in cands:
+            cl = [x for x in cands if abs(x / c - 1) <= 0.035]
+            if len(cl) > len(best_cluster):
+                best_cluster = cl
+        if len(best_cluster) >= 2:
+            r = float(np.median(best_cluster))
+            notes.append(f"{'horizontal' if horizontal else 'vertical'} dimension chain spacing: "
+                         f"{len(best_cluster)} pairs agree on {r:.3f} mm/px")
+            result.append(r)
+            counts.append(len(best_cluster))
+        else:
+            result.append(None)
+            counts.append(0)
+    return result[0], result[1], notes, counts
+
+
 def from_dimension_lines(words: list[Word], clean: np.ndarray, found: list | None = None,
                          support: list | None = None) -> tuple[float | None, float | None, list[str]]:
     """mm/px per axis from written dimensions and the dimension lines they sit on.
@@ -118,6 +184,68 @@ def from_dimension_lines(words: list[Word], clean: np.ndarray, found: list | Non
     return result[0], result[1], notes
 
 
+def from_scale_bar(words: list[Word]) -> tuple[float | None, list[str]]:
+    """Read a printed graphic scale bar (e.g. '0  1  2   5     10' above 'METER') -> exact mm/px.
+
+    Works even when DPI metadata is stripped from JPG/PNG exports.
+    """
+    # Locate a 'METER' / 'METRE' label or fall back to scanning horizontal tick rows with 0..5..10.
+    meter_pts = [w.center for w in words if w.text.strip().upper() in ("METER", "METRE", "METERS", "M")]
+    tick_vals = {0, 1, 2, 3, 4, 5, 10, 15, 20, 25, 50}
+    cands: list[tuple[float, float, int, float]] = []  # (y, x, meters, size)
+    for w in words:
+        if w.vertical:
+            continue
+        t = w.text.strip()
+        if t.isdigit():
+            v = int(t)
+            if v in tick_vals:
+                cands.append((w.center[1], w.center[0], v, w.size))
+    if len(cands) < 3:
+        return None, []
+    cands.sort(key=lambda it: it[0])
+    rows: list[list[tuple[float, float, int, float]]] = []
+    for it in cands:
+        tol = max(12.0, 0.9 * it[3])
+        if rows and abs(it[0] - rows[-1][-1][0]) <= tol:
+            rows[-1].append(it)
+        else:
+            rows.append([it])
+
+    best: tuple[int, float, list[int]] | None = None
+    for row in rows:
+        row.sort(key=lambda it: it[1])
+        # Keep strictly increasing values starting at 0 (or containing 0 and >= 2 other ticks).
+        if not any(v == 0 for _, _, v, _ in row):
+            continue
+        # If METER label exists, prefer rows within 4 text heights of it.
+        ry = float(np.median([it[0] for it in row]))
+        rh = float(np.median([it[3] for it in row]))
+        near_meter = any(abs(my - ry) <= max(60.0, 4.5 * rh) for _, my in meter_pts)
+        # Filter to a clean strictly increasing subset starting at 0.
+        z_idx = next(i for i, it in enumerate(row) if it[2] == 0)
+        seq = [row[z_idx]]
+        for it in row[z_idx + 1:]:
+            if it[2] > seq[-1][2] and it[1] > seq[-1][1] + 5.0:
+                seq.append(it)
+        if len(seq) < 3:
+            continue
+        # Check pairwise linear consistency: mm_per_px = (m_j - m_i) * 1000 / (x_j - x_i).
+        x0 = seq[0][1]
+        rates = [(v * 1000.0) / (x - x0) for _, x, v, _ in seq[1:] if x > x0 + 5.0]
+        if len(rates) < 2:
+            continue
+        med = float(np.median(rates))
+        inliers = [r for r in rates if abs(r / med - 1.0) <= 0.04]
+        if len(inliers) >= 2 and plausible(med, words) and (near_meter or len(inliers) >= 3):
+            score = len(inliers) + (2 if near_meter else 0)
+            if best is None or score > best[0]:
+                best = (score, float(np.median(inliers)), [v for _, _, v, _ in seq])
+    if best is None:
+        return None, []
+    return best[1], [f"graphic scale bar ({best[2]} m): {best[1]:.3f} mm/px"]
+
+
 def from_scale_note(page: Page, words: list[Word], exact: list | None = None) -> tuple[float | None, list[str]]:
     """`exact` gets True appended when the pixel density is known (PDF page size, real DPI)."""
     scales = find_scale_notes(words)
@@ -148,9 +276,14 @@ def refine_with_outline(scale: Scale, words: list[Word], outline_px: list[tuple[
     """Use overall dimensions against outer wall faces of each building (more exact than dim lines)."""
     if not outline_px:
         return scale
+    # An exact scale note on a known-DPI sheet should only be nudged slightly (scanner/print drift),
+    # never pulled far off by a partial outline.
+    max_rel = 0.035 if "known sheet size" in scale.source else (0.12 if scale.confidence >= 0.85 else 0.45)
     sx_list, sy_list = [], []
     for x0, y0, x1, y1 in outline_px:
         Wp, Dp = x1 - x0, y1 - y0
+        if Wp < 50 or Dp < 50:
+            continue
         for w in words:
             v = parse_mm(w.text)
             if v is None or v < 1000:
@@ -158,26 +291,48 @@ def refine_with_outline(scale: Scale, words: list[Word], outline_px: list[tuple[
             cx, cy = w.center
             if not w.vertical and x0 - 0.1 * Wp <= cx <= x1 + 0.1 * Wp and (y0 - 0.5 * Dp < cy < y0 or y1 < cy < y1 + 0.5 * Dp):
                 cand = v / Wp
-                if abs(cand / scale.sx - 1) < 0.1:
+                if abs(cand / scale.sx - 1) < max_rel and plausible(cand, words):
                     sx_list.append(cand)
             if w.vertical and y0 - 0.1 * Dp <= cy <= y1 + 0.1 * Dp and (x0 - 0.5 * Wp < cx < x0 or x1 < cx < x1 + 0.5 * Wp):
                 cand = v / Dp
-                if abs(cand / scale.sy - 1) < 0.1:
+                if abs(cand / scale.sy - 1) < max_rel and plausible(cand, words):
                     sy_list.append(cand)
     notes = list(scale.notes)
     sx, sy = scale.sx, scale.sy
-    if sx_list:
-        sx = max(sx_list, key=lambda c: -abs(c / scale.sx - 1))  # closest overall width
+    cand_x = min(sx_list, key=lambda c: abs(c / scale.sx - 1)) if sx_list else None
+    cand_y = min(sy_list, key=lambda c: abs(c / scale.sy - 1)) if sy_list else None
+    # Aspect ratio sanity: print/scan feed error is <= 2-3%, never 8-13%.
+    if cand_x and cand_y:
+        if abs(cand_x / cand_y - 1) <= 0.03:
+            sx, sy = cand_x, cand_y
+            notes.append(f"width refined from overall dimension to outer faces: {sx:.4f} mm/px")
+            notes.append(f"depth refined from overall dimension to outer faces: {sy:.4f} mm/px")
+        else:
+            # Keep whichever axis stays closer to the initial scale (a protruding stub on one axis
+            # often biases only that axis).
+            if abs(cand_x / scale.sx - 1) <= abs(cand_y / scale.sy - 1):
+                sx = cand_x
+                sy = sx * scale.sy / scale.sx
+                notes.append(f"width refined from overall dimension ({sx:.4f} mm/px); "
+                             f"depth candidate {cand_y:.4f} rejected (aspect mismatch)")
+            else:
+                sy = cand_y
+                sx = sy * scale.sx / scale.sy
+                notes.append(f"depth refined from overall dimension ({sy:.4f} mm/px); "
+                             f"width candidate {cand_x:.4f} rejected (aspect mismatch)")
+    elif cand_x and abs(cand_x / scale.sy - 1) <= 0.03:
+        sx = cand_x
         notes.append(f"width refined from overall dimension to outer faces: {sx:.4f} mm/px")
-    if sy_list:
-        sy = max(sy_list, key=lambda c: -abs(c / scale.sy - 1))
+        if abs(sx / scale.sy - 1) < 0.02:
+            sy = sx * scale.sy / scale.sx
+    elif cand_y and abs(cand_y / scale.sx - 1) <= 0.03:
+        sy = cand_y
         notes.append(f"depth refined from overall dimension to outer faces: {sy:.4f} mm/px")
-    if sx_list and not sy_list and abs(sx / scale.sy - 1) < 0.02:
-        sy = sx * scale.sy / scale.sx
-    if sy_list and not sx_list and abs(sy / scale.sx - 1) < 0.02:
-        sx = sy * scale.sx / scale.sy
-    src = scale.source + (" + outline" if sx_list or sy_list else "")
-    return Scale(sx, sy, src, min(0.98, scale.confidence + (0.1 if sx_list or sy_list else 0)), notes,
+        if abs(sy / scale.sx - 1) < 0.02:
+            sx = sy * scale.sx / scale.sy
+    changed = (sx != scale.sx) or (sy != scale.sy)
+    src = scale.source + (" + outline" if changed else "")
+    return Scale(sx, sy, src, min(0.98, scale.confidence + (0.1 if changed else 0)), notes,
                  scale.dim_lines)
 
 
@@ -195,6 +350,8 @@ def initial_scale(page: Page, words: list[Word], clean: np.ndarray, user: dict |
     dim_lines: list = []  # found either way: wall detection needs them erased
     support: list[int] = []
     sx, sy, notes = from_dimension_lines(words, clean, dim_lines, support)
+    cx, cy, cnotes, csup = from_dimension_chains(words)
+    notes += cnotes
     if user:
         if "mm_per_px" in user:
             s = float(user["mm_per_px"])
@@ -207,34 +364,64 @@ def initial_scale(page: Page, words: list[Word], clean: np.ndarray, user: dict |
             notes.append(f"{name} dimension reading {v:.3f} mm/px rejected (text would be implausibly sized)")
     sx = sx if plausible(sx, words) else None
     sy = sy if plausible(sy, words) else None
+    # Dimension chain midpoint spacing (2+ agreeing pairs) is immune to broken dimension lines;
+    # prefer it when line reading is missing, has low support, or disagrees strongly.
+    if cx and (not sx or (support and support[0] < 2 and abs(cx / sx - 1) > 0.04)):
+        sx = cx
+        if support:
+            support[0] = max(support[0], csup[0])
+    if cy and (not sy or (len(support) > 1 and support[1] < 2 and abs(cy / sy - 1) > 0.04)):
+        sy = cy
+        if len(support) > 1:
+            support[1] = max(support[1], csup[1])
     if sx and sy and abs(sx / sy - 1) > 0.05:  # axes disagree: keep the better-supported one
-        notes.append("horizontal and vertical readings disagree; using horizontal")
-        sy = sx
+        sx_sup = support[0] if support else 1
+        sy_sup = support[1] if len(support) > 1 else 1
+        if sy_sup > sx_sup:
+            notes.append("horizontal and vertical readings disagree; using vertical (better supported)")
+            sx = sy
+        else:
+            notes.append("horizontal and vertical readings disagree; using horizontal")
+            sy = sx
     exact: list[bool] = []
     note_s, note_notes = from_scale_note(page, words, exact)
     if note_s and not plausible(note_s, words):
         note_notes.append("scale note rejected (paper size assumption does not fit)")
         note_s = None
     notes += note_notes
+    bar_s, bar_notes = from_scale_bar(words)
+    notes += bar_notes
     note_exact = bool(note_s and exact and exact[0])
+    # For vector PDFs with an explicit scale note (e.g. SKALA 1:50 on an A2 vector page),
+    # 25.4 / dpi * scale is mathematically exact (zero scanner distortion). Always prefer it
+    # over noisy raster dimension-line measurements when dimensions are absent or agree within 4%.
+    if note_exact and page.source == "pdf" and page.vector_paths:
+        if not (sx or sy) or abs(((sx or sy) + (sy or sx)) / 2 / note_s - 1) <= 0.04:
+            if sx or sy:
+                notes.append("vector PDF exact sheet scale agrees with dimensions; using exact PDF scale")
+            return Scale(note_s, note_s, "scale note + known sheet size", 0.99, notes, dim_lines)
     if note_exact and (sx or sy):
         dims = (sx or sy, sy or sx)
-        if abs((dims[0] + dims[1]) / 2 / note_s - 1) > 0.05 and max(support or [0]) < 2:
-            # One stray number on one line (an order number in the title block, say) must not
-            # outvote a scale note on a sheet whose size is known exactly.
-            notes.append("dimension reading disagrees with the exact scale note and has only one line "
-                         "behind it; using the scale note")
-            sx = sy = None
-            dim_lines = []
+        if abs((dims[0] + dims[1]) / 2 / note_s - 1) > 0.025:
+            # Known DPI + printed scale note (e.g. 200 dpi at 1:100 = 12.700 mm/px) is exact;
+            # keep dim_lines for erasing, but trust the exact sheet scale unless dim lines agree tightly.
+            notes.append("dimension reading differs from exact scale note; using the scale note")
+            return Scale(note_s, note_s, "scale note + known sheet size", 0.92, notes, dim_lines)
     if note_exact and not (sx or sy):
         return Scale(note_s, note_s, "scale note + known sheet size", 0.9, notes, dim_lines)
     if sx or sy:
         sx, sy = sx or sy, sy or sx
-        conf = 0.85
-        if note_s and abs((sx + sy) / 2 / note_s - 1) < 0.05:
+        max_sup = max(support or [1])
+        conf = 0.88 if max_sup >= 2 else 0.72
+        if bar_s and abs((sx + sy) / 2 / bar_s - 1) < 0.04:
+            conf = 0.94
+            notes.append("graphic scale bar agrees with dimensions")
+        elif note_s and abs((sx + sy) / 2 / note_s - 1) < 0.05:
             conf = 0.92
             notes.append("scale note agrees with dimensions")
         return Scale(sx, sy, "dimensions", conf, notes, dim_lines)
+    if bar_s:
+        return Scale(bar_s, bar_s, "graphic scale bar", 0.88, notes, dim_lines)
     if note_s:
         return Scale(note_s, note_s, "scale note", 0.6, notes, dim_lines)
     return None

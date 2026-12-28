@@ -36,19 +36,24 @@ class Wall:
         return self.a[0] + ux * offset, self.a[1] + uy * offset
 
     def polygon(self) -> Polygon:
-        # Extended by half the thickness at both ends so corners and T-junctions fill solid.
-        return LineString([self.a, self.b]).buffer(self.thickness / 2, cap_style="square", join_style="mitre")
+        # Axis-aligned walls extend by t/2 with square caps so 90-deg corners and T-junctions fill
+        # sharp and solid; angled walls use round caps so 45-deg corners seal without poking out.
+        dx, dy = abs(self.b[0] - self.a[0]), abs(self.b[1] - self.a[1])
+        ortho = min(dx, dy) <= 0.02 * max(dx, dy, 1.0)
+        cap = "square" if ortho else "round"
+        return LineString([self.a, self.b]).buffer(self.thickness / 2, cap_style=cap, join_style="mitre")
 
 
 @dataclass
 class Opening:
     id: str
-    kind: str  # "door" | "window" | "opening" (passage without a door)
+    kind: str  # "door" | "window" | "sliding_door" | "garage_door" | "opening"
     wall: str
     offset: float  # along the wall from `a` to the opening centre
-    width: float  # clear opening in the wall
+    width: float  # clear rough opening in the wall (håltagningsmått)
     swing: int = 1  # doors: +1 swings to the left of a->b, -1 to the right
     hinge_at_start: bool = True  # doors: hinge on the side nearer `a`
+    frame_width: float = 45.0  # doors: jamb frame (karm) width on each side (mm)
 
     def center(self, wall: Wall) -> Pt:
         return wall.point_at(self.offset)

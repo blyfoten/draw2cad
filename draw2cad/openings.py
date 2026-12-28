@@ -55,33 +55,80 @@ def _parallel_lines(img: np.ndarray, b: Band, a0: float, a1: float, pen: float) 
     return cv2.morphologyEx(sub, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1)))
 
 
-def classify_gap(b: Band, g0: float, g1: float, clean: np.ndarray, thin: np.ndarray, pen: float) -> OpenPx:
+def _door_match(sq: np.ndarray, gap_w: float, pad: int, pen: float) -> tuple[float, bool]:
+    """Score how well a padded crop beside a gap matches a 90-degree door leaf + swing arc.
+
+    Returns (score, hinge_lo). Row 0 is closest to the wall face (where the hinge sits);
+    columns `pad .. pad + gap_w` span the actual gap `[g0, g1]`.
+    """
+    h, w = sq.shape
+    if h < 6 or w < 6 or gap_w < 6:
+        return 0.0, True
+    # Reject filled boxes or heavy clutter (a thin door symbol occupies < ~35% of its w x w square).
+    if np.count_nonzero(sq) / sq.size > 0.42:
+        return 0.0, True
+    tol = max(2, int(round(1.8 * pen)))
+    hit = cv2.dilate(sq, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tol + 1, 2 * tol + 1))) > 0
+    best_score, best_lo = 0.0, True
+    # Allow the hinge x-coordinate to sit within +/- (pad + pen) of the nominal jamb edge,
+    # and test both frameless (r = gap_w) and framed Swedish doors (r ~ gap_w - 2*karm).
+    shift = max(2, int(round(pad + pen)))
+    r_full = float(min(h - 1, max(6.0, gap_w)))
+    candidates = [(r_full, 0.0)]
+    if gap_w >= 14.0:
+        candidates.append((max(6.0, 0.89 * r_full), 0.055 * gap_w))
+    for r, inset in candidates:
+        n = max(16, int(round(r)))
+        t_leaf = np.linspace(0.15, 0.92, n)
+        ang = np.linspace(0.12, np.pi / 2 - 0.12, n)
+        ly = np.clip(np.round(t_leaf * r).astype(int), 0, h - 1)
+        ay = np.clip(np.round(r * np.sin(ang)).astype(int), 0, h - 1)
+        for hinge_lo in (True, False):
+            cx0 = int(round((pad + inset) if hinge_lo else (w - 1 - pad - inset)))
+            xs_try = range(max(0, cx0 - shift), min(w, cx0 + shift + 1), max(1, tol // 2))
+            for hx in xs_try:
+                lx = np.full(n, hx, dtype=int)
+                leaf_frac = float(hit[ly, lx].mean())
+                if leaf_frac < 0.35:
+                    continue
+                if hinge_lo:
+                    ax = np.clip(np.round(hx + r * np.cos(ang)).astype(int), 0, w - 1)
+                else:
+                    ax = np.clip(np.round(hx - r * np.cos(ang)).astype(int), 0, w - 1)
+                arc_frac = float(hit[ay, ax].mean())
+                if (leaf_frac >= 0.40 and arc_frac >= 0.30) or (leaf_frac >= 0.35 and arc_frac >= 0.40):
+                    score = 0.5 * (leaf_frac + arc_frac)
+                    if score > best_score:
+                        best_score, best_lo = score, hinge_lo
+    return best_score, best_lo
+
+
+def classify_gap(b: Band, g0: float, g1: float, clean: np.ndarray, thin: np.ndarray, pen: float,
+                 max_door_px: float | None = None) -> OpenPx:
     w = g1 - g0
     # Window (exterior walls only): two or more lines run along the wall through the gap.
     par = _parallel_lines(clean, b, g0 + 2 * pen, g1 - 2 * pen, pen)
     if b.exterior and par.size and (_runs_per_column(par) >= 2).mean() >= 0.6:
         return OpenPx("window", g0, g1)
-    # Door: a swing arc and leaf on one side, filling a w x w square with thin ink.
-    best = None
-    expected = 2.57 * pen / max(w, 1)  # (pi/2 + 1) * w * pen / w^2
-    for side, (f0, f1) in ((-1, (b.f0 - w, b.f0 - pen)), (1, (b.f1 + pen, b.f1 + w))):
-        sq = _crop(thin, b, g0, g1, f0, f1)
-        if sq.size == 0:
-            continue
-        density = np.count_nonzero(sq) / sq.size
-        if 0.3 * expected <= density <= 6 * expected and (best is None or density > best[0]):
-            # The leaf runs across the whole square at the hinge end; the arc only meets the
-            # wall at the other end.
-            strip = max(2, int(3 * pen))
-            lo = np.count_nonzero(sq[:, :strip])
-            hi = np.count_nonzero(sq[:, -strip:])
-            best = (density, side, lo >= hi)
-    if best:
-        return OpenPx("door", g0, g1, side=best[1], hinge_lo=best[2])
+    # Door: a straight leaf + 90-degree swing arc on one side of the gap, within plausible door width.
+    if max_door_px is None or w <= 1.25 * max_door_px:
+        best = None
+        pad = max(3, int(round(2 * pen)))
+        for side, (f0, f1) in ((-1, (b.f0 - w - pen, b.f0)), (1, (b.f1, b.f1 + w + pen))):
+            sq = _crop(thin, b, g0 - pad, g1 + pad, f0, f1)
+            if sq.size == 0:
+                continue
+            oriented = sq[::-1] if side == -1 else sq
+            score, hinge_lo = _door_match(oriented, w, pad, pen)
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, side, hinge_lo)
+        if best:
+            return OpenPx("door", g0, g1, side=best[1], hinge_lo=best[2])
     return OpenPx("opening", g0, g1)
 
 
-def join_walls(bands: list[Band], clean: np.ndarray, thin: np.ndarray, pen: float, t_max: float) -> list[WallPx]:
+def join_walls(bands: list[Band], clean: np.ndarray, thin: np.ndarray, pen: float, t_max: float,
+               max_door_px: float | None = None) -> list[WallPx]:
     """Merge collinear bands separated by a door/window-sized gap into one wall with an opening."""
     tol = max(1.5, 0.75 * pen)
     max_gap = max(8 * t_max, 40 * pen)
@@ -95,7 +142,7 @@ def join_walls(bands: list[Band], clean: np.ndarray, thin: np.ndarray, pen: floa
                 prev.band.hi = max(prev.band.hi, b.hi)
                 continue
             if gap <= max_gap:
-                prev.openings.append(classify_gap(prev.band, prev.band.hi, b.lo, clean, thin, pen))
+                prev.openings.append(classify_gap(prev.band, prev.band.hi, b.lo, clean, thin, pen, max_door_px))
                 prev.band.hi = b.hi
                 continue
         walls.append(WallPx(Band(b.horizontal, b.lo, b.hi, b.f0, b.f1, b.exterior, b.outer)))
@@ -124,7 +171,7 @@ def doors_at_ends(walls: list[WallPx], clean: np.ndarray, thin: np.ndarray, pen:
                 continue
             d, o = best
             g0, g1 = (b.hi, o.f0) if end == "hi" else (o.f1, b.lo)
-            op = classify_gap(b, g0, g1, clean, thin, pen)
+            op = classify_gap(b, g0, g1, clean, thin, pen, max_gap)
             if op.kind == "door":
                 wp.openings.append(op)
                 if end == "hi":
@@ -144,12 +191,27 @@ def windows_inside(walls: list[WallPx], clean: np.ndarray, pen: float) -> None:
         par = _parallel_lines(clean, b, a0, a1, pen)
         if par.size == 0:
             continue
-        # An outlined wall is empty between its faces (hatching is removed by the along-wall
-        # opening); a window has glass line(s) there. Filled walls are solid and excluded.
+        # Measure wall fill STRICTLY inside the wall band [off : off + b.t], not including the
+        # 2*pen exterior padding above/below (including padding made solid black walls score ~0.62
+        # and falsely turn entire solid walls into giant windows).
         off = int(2 * pen)
-        mid = par[off + int(0.25 * b.t):off + int(0.75 * b.t) + 1]
-        solid = (par > 0).mean(axis=0) > 0.8
-        is_win = (mid > 0).any(axis=0) & ~solid
+        bh = int(round(b.t))
+        interior = par[off + 1:off + max(2, bh - 1)]
+        # Exclude wall face stroke thickness from `mid` so outlined wall faces do not trigger
+        # false windows on thin exterior walls.
+        margin = max(int(round(pen + 1.5)), int(round(0.28 * b.t)))
+        if bh <= 2 * margin:
+            continue
+        mid = par[off + margin:off + bh - margin]
+        if interior.size == 0 or mid.size == 0:
+            continue
+        solid = (interior > 0).mean(axis=0) > 0.72
+        # An empty outlined wall has 2 runs (outer + inner face); a window inside a wall has >= 3
+        # runs STRICTLY inside the wall band (excluding the 2*pen padding outside where bed
+        # headboards or cabinets sit flush against the interior wall face).
+        band_slice = par[max(0, off - 1):off + bh + 1]
+        runs = _runs_per_column(band_slice)
+        is_win = (mid > 0).any(axis=0) & ~solid & (runs >= 3)
         # Close small breaks, then take stretches at least ~a wall thickness long.
         k = max(1, int(2 * pen))
         is_win = cv2.morphologyEx(is_win.astype(np.uint8)[None], cv2.MORPH_CLOSE,
@@ -164,15 +226,24 @@ def windows_inside(walls: list[WallPx], clean: np.ndarray, pen: float) -> None:
 
 
 def find_openings(bands: list[Band], clean: np.ndarray, wall_mask: np.ndarray, pen: float, t_max: float,
-                  window_img: np.ndarray | None = None, max_door_px: float | None = None) -> list[WallPx]:
+                  window_img: np.ndarray | None = None, max_door_px: float | None = None,
+                  gray: np.ndarray | None = None) -> list[WallPx]:
     """`window_img`: where to look for window glass lines, if not in `clean` (vector PDFs draw
     windows with a different pen than the walls). `max_door_px`: widest door, when the scale is known."""
     walls_img = np.zeros_like(clean)
     for b in bands:
         x0, y0, x1, y1 = b.rect()
         cv2.rectangle(walls_img, (int(x0), int(y0)), (int(x1), int(y1)), 255, -1)
-    thin = cv2.bitwise_and(clean, cv2.bitwise_not(cv2.dilate(walls_img, np.ones((3, 3), np.uint8), iterations=int(pen))))
-    walls = join_walls(bands, clean if window_img is None else window_img, thin, pen, t_max)
+    # Use a more sensitive thin-stroke mask when grayscale is available so faint door swing arcs
+    # on scans/rough drawings are still detected.
+    src_thin = clean
+    if gray is not None:
+        paper = float(np.median(gray))
+        noise = 1.4826 * float(np.median(np.abs(gray[gray > paper - 25] - paper)))
+        faint = np.where(gray < paper - max(16.0, 3.2 * noise), 255, 0).astype(np.uint8)
+        src_thin = cv2.bitwise_or(clean, faint)
+    thin = cv2.bitwise_and(src_thin, cv2.bitwise_not(cv2.dilate(walls_img, np.ones((3, 3), np.uint8), iterations=1)))
+    walls = join_walls(bands, clean if window_img is None else window_img, thin, pen, t_max, max_door_px)
     doors_at_ends(walls, clean, thin, pen, max_door_px or max(3 * t_max, 20 * pen))
     windows_inside(walls, clean if window_img is None else window_img, pen)
     return walls

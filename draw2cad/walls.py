@@ -67,7 +67,7 @@ def remove_text(ink: np.ndarray, words: list[Word], pen: float) -> np.ndarray:
     """Drop small connected components (letters, symbols) and anything inside an OCR text box."""
     n, lab, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     H, W = ink.shape
-    small = max(10 * pen, 0.012 * max(H, W))
+    small = max(8 * pen, 0.010 * max(H, W))
     x, y, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
     drop = (w < small) & (h < small)
     for wd in words:
@@ -120,8 +120,9 @@ def narrow_enclosed(clean: np.ndarray, pen: float, max_width: float) -> np.ndarr
     """
     from scipy import ndimage
 
-    lines = cv2.dilate(clean, np.ones((3, 3), np.uint8))
-    free = (lines == 0).astype(np.uint8)
+    # Do not pre-dilate `clean`: 4-connected white regions cannot leak across 8-connected ink lines,
+    # whereas pre-dilating collapses thin interior walls whose internal white gap is only 2-3 px.
+    free = (clean == 0).astype(np.uint8)
     n, lab = cv2.connectedComponents(free, connectivity=4)
     if n <= 1:
         return np.zeros_like(clean)
@@ -130,12 +131,47 @@ def narrow_enclosed(clean: np.ndarray, pen: float, max_width: float) -> np.ndarr
     widest = ndimage.maximum(dt, lab, idx) * 2
     area = np.bincount(lab.ravel(), minlength=n)[1:]
     border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
-    ok = (widest <= max_width) & (area >= (3 * pen) ** 2)
+    ok = (widest <= max_width) & (area >= max(9, (2 * pen) ** 2))
     ok[border[border > 0] - 1] = False
     keep = np.zeros(n, bool)
     keep[1:] = ok
     fill = keep[lab].astype(np.uint8) * 255
-    return cv2.dilate(fill, np.ones((3, 3), np.uint8), iterations=2)  # take the face lines along
+    # Dilate by 1 px so the face strokes are included without inflating wall thickness by +4 px.
+    return cv2.dilate(fill, np.ones((3, 3), np.uint8), iterations=1)
+
+
+def hatch_fill(clean: np.ndarray, pen: float, max_gap: float) -> np.ndarray:
+    """Regions filled with 45-degree diagonal hatching (common in Swedish architectural plans).
+
+    Isolates genuine diagonal hatch strokes (45/135 deg) so empty furniture/cabinet boxes, dashed
+    lines, and stair treads stay white while hatched walls become solid.
+    """
+    H, W = clean.shape
+    k_hv = max(18, int(0.015 * max(H, W)))
+    hv_h = cv2.morphologyEx(clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k_hv, 1)))
+    hv_v = cv2.morphologyEx(clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k_hv)))
+    non_hv = cv2.bitwise_and(clean, cv2.bitwise_not(cv2.bitwise_or(hv_h, hv_v)))
+    # Keep only actual diagonal strokes (length >= 5 px at 45 or 135 deg).
+    dlen = max(5, int(round(2.5 * pen + 2)))
+    k45 = np.eye(dlen, dtype=np.uint8)
+    k135 = np.fliplr(k45).copy()
+    diag = cv2.bitwise_or(
+        cv2.morphologyEx(non_hv, cv2.MORPH_OPEN, k45),
+        cv2.morphologyEx(non_hv, cv2.MORPH_OPEN, k135),
+    )
+    if np.count_nonzero(diag) < 200:
+        return np.zeros_like(clean)
+    k = int(max(9, min(21, round(max_gap * 0.45)))) | 1
+    density = cv2.blur((diag > 0).astype(np.float32), (k, k))
+    thresh = max(0.08, min(0.18, 0.9 * pen / max(k, 1)))
+    dense = np.where(density >= thresh, 255, 0).astype(np.uint8)
+    if np.count_nonzero(dense) == 0:
+        return dense
+    narrow = narrow_enclosed(clean, pen, max_gap + pen)
+    # Keep diagonal-hatched regions clipped to enclosed narrow walls or closely bridged strokes.
+    closed = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, _ellipse(k))
+    hatched = cv2.bitwise_and(cv2.dilate(dense, _ellipse(max(3, int(pen + 2)))), cv2.bitwise_or(narrow, closed))
+    return cv2.morphologyEx(hatched, cv2.MORPH_OPEN, _ellipse(max(3, int(round(pen + 2)))))
 
 
 ALL_CUES = ("solid", "tone", "pairs", "narrow")
@@ -143,13 +179,21 @@ ALL_CUES = ("solid", "tone", "pairs", "narrow")
 
 def wall_mask(clean: np.ndarray, gray: np.ndarray, pen: float, max_gap: float,
               cues: tuple[str, ...] = ALL_CUES) -> tuple[np.ndarray, float, str]:
-    """Cues: solid = thick strokes; tone = pale grey fill; pairs = bridge parallel face lines;
+    """Cues: solid = thick strokes; tone = pale grey / hatched fill; pairs = bridge parallel face lines;
     narrow = fill enclosed spaces no wider than a wall."""
-    k0 = int(round(2 * pen + 1))
-    solid = cv2.morphologyEx(clean, cv2.MORPH_OPEN, _ellipse(k0)) if "solid" in cues else np.zeros_like(clean)
-    if "tone" in cues:
-        solid = cv2.bitwise_or(solid, tone_fill(gray, clean, pen))
-    filled = np.count_nonzero(solid) > 0.25 * max(1, np.count_nonzero(clean))
+    # Use pen + 2 (not 2*pen + 1) so thin drafting lines disappear while 70-95 mm filled interior
+    # walls (~4-6 px) survive intact.
+    k_solid = max(3, int(round(pen + 2)))
+    solid_ink = cv2.morphologyEx(clean, cv2.MORPH_OPEN, _ellipse(k_solid)) if "solid" in cues else np.zeros_like(clean)
+    tone = tone_fill(gray, clean, pen) if "tone" in cues else np.zeros_like(clean)
+    solid = cv2.bitwise_or(solid_ink, tone)
+    clean_nz = max(1, np.count_nonzero(clean))
+    # Distinguish genuinely thick solid-black walls from blurred 2-3 px outlined strokes using
+    # stroke thickness (distance transform inside ink): filled exterior walls are >= 4*pen thick.
+    dt_ink = cv2.distanceTransform((clean > 0).astype(np.uint8), cv2.DIST_L2, 3)
+    ink_thick95 = 2.0 * float(np.percentile(dt_ink[clean > 0], 95)) if np.count_nonzero(clean) else 0.0
+    filled_ink = (ink_thick95 >= max(4.0 * pen, 8.0)) and (np.count_nonzero(solid_ink) > 0.35 * clean_nz)
+    filled = filled_ink or (np.count_nonzero(tone) > 0.25 * clean_nz)
 
     # The thickest wall's face spacing: the widest strong peak that is still plausible for a wall.
     # Wider peaks come from furniture, title-block rows and roof hatching.
@@ -158,30 +202,47 @@ def wall_mask(clean: np.ndarray, gray: np.ndarray, pen: float, max_gap: float,
     if peaks:
         top = max(s for _, s in peaks)
         gap = max(g for g, s in peaks if s >= 0.3 * top)
+
+    narrow = narrow_enclosed(clean, pen, max_gap + pen) if ("narrow" in cues or "tone" in cues) else np.zeros_like(clean)
+    # Detect hatched walls: diagonal hatching actually occupies a large share of enclosed narrow regions.
+    hatched = hatch_fill(clean, pen, max_gap) if ("tone" in cues and not filled_ink) else np.zeros_like(clean)
+    narrow_nz = np.count_nonzero(narrow)
+    is_hatched = (not filled_ink) and (np.count_nonzero(hatched) > 0.15 * clean_nz) and (
+        narrow_nz == 0 or np.count_nonzero(hatched & narrow) > 0.28 * narrow_nz
+    )
+
     bridged = np.zeros_like(clean)
-    if gap > 0 and "pairs" in cues:
-        L = int(gap + pen + 2)
-        ch = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (L, 1)))
-        cv = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, L)))
-        bridged = cv2.morphologyEx(cv2.bitwise_or(ch, cv), cv2.MORPH_OPEN, _ellipse(k0 + 2))
-    mask = cv2.bitwise_or(solid, bridged)
-    if "narrow" in cues:
-        narrow = narrow_enclosed(clean, pen, max_gap + pen)
-        mask = cv2.bitwise_or(mask, cv2.morphologyEx(narrow, cv2.MORPH_OPEN, _ellipse(k0 + 2)))
+    if filled_ink:
+        # Solid black walls are already complete in `solid`; bridging parallel lines or filling narrow
+        # spaces would only turn window glass pairs and furniture boxes into false walls.
+        mask = solid
+    elif is_hatched:
+        mask = cv2.bitwise_or(solid, hatched)
+    else:
+        k_open = max(3, int(round(pen + 2)))
+        if gap > 0 and "pairs" in cues:
+            L = int(gap + pen + 2)
+            ch = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (L, 1)))
+            cv = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, L)))
+            bridged = cv2.morphologyEx(cv2.bitwise_or(ch, cv), cv2.MORPH_OPEN, _ellipse(k_open))
+        mask = cv2.bitwise_or(solid, bridged)
+        if "narrow" in cues:
+            mask = cv2.bitwise_or(mask, cv2.morphologyEx(narrow, cv2.MORPH_OPEN, _ellipse(k_open)))
 
     dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 3)
     t_solid = 2 * float(np.percentile(dt[dt > 0], 99)) + 1 if np.count_nonzero(dt) else 0.0
-    t_max = max(t_solid, gap + pen if gap else 0.0, 3 * pen)
-    style = "filled" if filled else ("outlined" if gap else "unknown")
+    t_max = max(t_solid, gap + pen if (gap and not filled_ink) else 0.0, 3 * pen)
+    style = "filled" if filled_ink else ("hatched" if is_hatched else ("filled" if filled else ("outlined" if gap else "unknown")))
     return mask, t_max, style
 
 
 def _bands_one_way(mask: np.ndarray, horizontal: bool, min_len: int, t_max: float) -> list[Band]:
     m = mask if horizontal else mask.T
+    # Opening length MUST exceed t_max so perpendicular walls disconnect into separate components.
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (min_len, 1)))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=4)
     out = []
-    tol = max(2, int(0.15 * t_max))
+    tol = max(2, int(0.18 * t_max))
     for i in range(1, n):
         x, y, w, h, _ = stats[i]
         sub = lab[y:y + h, x:x + w] == i
@@ -255,7 +316,7 @@ def regularize(bands: list[Band], tol: float) -> list[Band]:
 
 
 def merge_collinear(bands: list[Band], tol: float) -> list[Band]:
-    """Join pieces of the same wall line that touch or overlap."""
+    """Join pieces of the same wall line that touch or overlap, and drop short overlapping duplicates."""
     out: list[Band] = []
     key = lambda b: (b.horizontal, round(b.f0 / tol), round(b.f1 / tol), b.lo)
     for b in sorted(bands, key=key):
@@ -265,46 +326,116 @@ def merge_collinear(bands: list[Band], tol: float) -> list[Band]:
             p.hi = max(p.hi, b.hi)
         else:
             out.append(Band(b.horizontal, b.lo, b.hi, b.f0, b.f1))
-    return out
+    # Drop short spurious bands that heavily overlap a much longer parallel wall along both axes
+    # (e.g. a window sill or jamb bulge sitting on the same face as an exterior wall).
+    keep: list[Band] = []
+    for b in sorted(out, key=lambda b: -b.length):
+        dup = False
+        for k in keep:
+            if k.horizontal != b.horizontal:
+                continue
+            along_ov = min(k.hi, b.hi) - max(k.lo, b.lo)
+            across_ov = min(k.f1, b.f1) - max(k.f0, b.f0)
+            if along_ov >= 0.65 * b.length and across_ov >= 0.5 * min(k.t, b.t):
+                dup = True
+                break
+        if not dup:
+            keep.append(b)
+    return keep
 
 
 def footprint_mask(shape: tuple[int, int], bands: list[Band], bridge: int,
                    room_points: list[tuple[float, float]] | None = None) -> np.ndarray:
-    """Filled building outline: walls with door/window gaps bridged, holes filled.
+    """Filled building outline: walls with door/window gaps bridged along wall axes, holes filled.
 
-    With `room_points` (positions of recognised room names), only outlines that contain a room
-    name count as buildings; that rules out title blocks and legend frames, which also enclose space.
+    Bridging along wall axes (rather than a giant isotropic square closing) preserves concave
+    corners and stepped L/U-shaped building outlines. With `room_points`, only outlines that
+    contain a room name count as buildings (ruling out title blocks and legend frames).
     """
     m = np.zeros(shape, np.uint8)
     for b in bands:
         x0, y0, x1, y1 = b.rect()
         cv2.rectangle(m, (int(x0), int(y0)), (int(x1) - 1, int(y1) - 1), 255, -1)
     walls = m.copy()
-    k = max(3, bridge)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
-    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    kept = []
-    for c in contours:
-        one = np.zeros_like(m)
-        cv2.drawContours(one, [c], -1, 255, -1)
-        # A building encloses rooms; a shape that is mostly wall (a margin bar, a title-block
-        # rule, a solid legend symbol) encloses nothing and is not a building.
-        if np.count_nonzero(one) < 2 * np.count_nonzero(walls & one):
-            continue
-        rooms = sum(1 for x, y in room_points or [] if cv2.pointPolygonTest(c, (float(x), float(y)), False) >= 0)
-        kept.append((rooms, np.count_nonzero(one), one))
-    filled = np.zeros_like(m)
-    if not kept:
+    # Bridge collinear wall gaps (doors, windows, sliding glass doors) up to `bridge` px along
+    # each wall's own axis, without filling exterior concave courtyards.
+    for horizontal in (True, False):
+        bs = sorted([b for b in bands if b.horizontal == horizontal], key=lambda b: (b.mid, b.lo))
+        for i, a in enumerate(bs):
+            for b in bs[i + 1:]:
+                if b.f0 > a.f1 + max(4.0, 0.5 * a.t):
+                    break
+                if min(a.f1, b.f1) - max(a.f0, b.f0) < 0.25 * min(a.t, b.t):
+                    continue
+                gap = b.lo - a.hi if b.lo >= a.hi else a.lo - b.hi
+                if 0 < gap <= bridge:
+                    lo, hi = (a.hi, b.lo) if b.lo >= a.hi else (b.hi, a.lo)
+                    f0, f1 = min(a.f0, b.f0), max(a.f1, b.f1)
+                    if horizontal:
+                        cv2.rectangle(m, (int(lo), int(f0)), (int(hi), int(f1)), 255, -1)
+                    else:
+                        cv2.rectangle(m, (int(f0), int(lo)), (int(f1), int(hi)), 255, -1)
+    # Also bridge corner doors where a wall stops just short of a perpendicular wall.
+    for a in bands:
+        for b in bands:
+            if a.horizontal == b.horizontal:
+                continue
+            if not (b.lo - bridge <= a.mid <= b.hi + bridge):
+                continue
+            if 0 < b.f0 - a.hi <= bridge:
+                if a.horizontal:
+                    cv2.rectangle(m, (int(a.hi), int(a.f0)), (int(b.f1), int(a.f1)), 255, -1)
+                else:
+                    cv2.rectangle(m, (int(a.f0), int(a.hi)), (int(a.f1), int(b.f1)), 255, -1)
+            elif 0 < a.lo - b.f1 <= bridge:
+                if a.horizontal:
+                    cv2.rectangle(m, (int(b.f0), int(a.f0)), (int(a.lo), int(a.f1)), 255, -1)
+                else:
+                    cv2.rectangle(m, (int(a.f0), int(b.f0)), (int(a.f1), int(a.lo)), 255, -1)
+    # Small local close only to seal corner mitres.
+    k_small = max(5, min(25, bridge // 8))
+    m_axis = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k_small, k_small)))
+
+    def _extract_filled(mask_img: np.ndarray) -> np.ndarray:
+        contours, _ = cv2.findContours(mask_img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        kept = []
+        for c in contours:
+            one = np.zeros_like(mask_img)
+            cv2.drawContours(one, [c], -1, 255, -1)
+            if np.count_nonzero(one) < 2 * np.count_nonzero(walls & one):
+                continue
+            rooms = sum(1 for x, y in room_points or [] if cv2.pointPolygonTest(c, (float(x), float(y)), False) >= 0)
+            kept.append((rooms, np.count_nonzero(one), one))
+        filled = np.zeros_like(mask_img)
+        if not kept:
+            return filled
+        if any(r for r, _, _ in kept):
+            for r, _, one in kept:
+                if r:
+                    filled |= one
+        else:
+            biggest = max(a for _, a, _ in kept)
+            for _, a, one in kept:
+                if a >= 0.25 * biggest:
+                    filled |= one
         return filled
-    if any(r for r, _, _ in kept):
-        for r, _, one in kept:
-            if r:
-                filled |= one
-    else:
-        biggest = max(a for _, a, _ in kept)
-        for _, a, one in kept:
-            if a >= 0.25 * biggest:
-                filled |= one
+
+    filled = _extract_filled(m_axis)
+    if np.count_nonzero(filled) == 0 and bridge > k_small:
+        # Fallback for severely fragmented outlines where axis bridging left an unclosed corner.
+        k_fb = max(3, bridge)
+        m_fb = cv2.morphologyEx(walls, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (k_fb, k_fb)))
+        filled = _extract_filled(m_fb)
+    if np.count_nonzero(filled) and bands:
+        # Remove dead-end protruding stubs (door leaves, dimension ticks sticking outside the
+        # outer wall). A square opening preserves sharp 90-deg axis-aligned building corners
+        # while erasing any narrow peninsula thinner than ~1.5x wall thickness.
+        max_t = max(b.t for b in bands)
+        k_stub = int(round(1.5 * max_t))
+        if k_stub >= 3:
+            pruned = cv2.morphologyEx(filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k_stub, k_stub)))
+            if np.count_nonzero(pruned) >= 0.5 * np.count_nonzero(filled):
+                filled = pruned
     return filled
 
 
@@ -365,8 +496,10 @@ def extract_walls(ink: np.ndarray, gray: np.ndarray, words: list[Word], pen: flo
         fp = footprint_mask(ink.shape, thick, int(door_px or 8 * t_max), room_points)
         if np.count_nonzero(fp):
             break
-    near = cv2.dilate(fp, _ellipse(int(t_max)))
-    bands = [b for b in bands if _inside_fraction(b, near) >= 0.5]
+    # `fp` already contains the exterior wall polygons; only add a small tolerance so exterior door
+    # leaves and dimension extension lines protruding outside the building are dropped.
+    near = cv2.dilate(fp, _ellipse(max(3, int(2 * pen + 2))))
+    bands = [b for b in bands if _inside_fraction(b, near) >= 0.65]
     classify_exterior(bands, fp, pen)
     return WallResult(bands, clean, mask, pen, t_max, style, fp)
 

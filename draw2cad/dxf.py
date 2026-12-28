@@ -18,16 +18,54 @@ DIM_OVERRIDE = {"dimtxt": 250, "dimtsz": 120, "dimexe": 120, "dimexo": 60, "dimg
                 "dimdec": 0, "dimtad": 1, "dimlfac": 1.0, "dimpost": "<>"}
 
 
+def door_frame_width(o: Opening) -> float:
+    """Effective jamb frame (karm) width on each side of a door opening (mm)."""
+    if o.kind != "door" or o.frame_width <= 0:
+        return 0.0
+    return min(float(o.frame_width), 0.15 * o.width)
+
+
+def door_frames(wall: Wall, o: Opening) -> list[list[Pt]]:
+    """Two closed door-frame (karm) jamb rectangles sitting inside the rough wall opening."""
+    fw = door_frame_width(o)
+    if fw <= 0:
+        return []
+    ux, uy = wall.direction
+    nx, ny = -uy, ux
+    cx, cy = o.center(wall)
+    h, t = o.width / 2.0, wall.thickness / 2.0
+    rects: list[list[Pt]] = []
+    for s in (-1, 1):
+        # Jamb runs from outer edge (s * h) inward by fw (towards opening center).
+        o0 = s * h
+        o1 = s * (h - fw)
+        a0, a1 = min(o0, o1), max(o0, o1)
+        rects.append([
+            (cx + ux * a0 - nx * t, cy + uy * a0 - ny * t),
+            (cx + ux * a1 - nx * t, cy + uy * a1 - ny * t),
+            (cx + ux * a1 + nx * t, cy + uy * a1 + ny * t),
+            (cx + ux * a0 + nx * t, cy + uy * a0 + ny * t),
+        ])
+    return rects
+
+
 def door_symbol(wall: Wall, o: Opening) -> tuple[Pt, Pt, Pt]:
-    """Hinge point, open leaf end and closed leaf end for a door drawn open at 90 degrees."""
+    """Hinge point, open leaf end and closed leaf end for a door drawn open at 90 degrees.
+
+    The hinge sits on the inner edge of the door frame (`karm`), so the leaf length and swing
+    arc radius equal `o.width - 2 * frame_width` (matching standard Swedish CAD door symbols).
+    """
     ux, uy = wall.direction
     nx, ny = -uy * o.swing, ux * o.swing
     cx, cy = o.center(wall)
+    fw = door_frame_width(o)
+    leaf_w = max(o.width - 2.0 * fw, 0.5 * o.width)
     s = -1 if o.hinge_at_start else 1
-    jx, jy = cx + s * ux * o.width / 2, cy + s * uy * o.width / 2
-    hinge = (jx + nx * wall.thickness / 2, jy + ny * wall.thickness / 2)
-    leaf = (hinge[0] + nx * o.width, hinge[1] + ny * o.width)
-    closed = (hinge[0] - s * ux * o.width, hinge[1] - s * uy * o.width)
+    jx = cx + s * ux * (o.width / 2.0 - fw)
+    jy = cy + s * uy * (o.width / 2.0 - fw)
+    hinge = (jx + nx * wall.thickness / 2.0, jy + ny * wall.thickness / 2.0)
+    leaf = (hinge[0] + nx * leaf_w, hinge[1] + ny * leaf_w)
+    closed = (hinge[0] - s * ux * leaf_w, hinge[1] - s * uy * leaf_w)
     return hinge, leaf, closed
 
 
@@ -42,6 +80,41 @@ def window_symbol(wall: Wall, o: Opening) -> list[tuple[Pt, Pt]]:
         px, py = cx + k * ux * h, cy + k * uy * h
         segs.append(((px - nx * t, py - ny * t), (px + nx * t, py + ny * t)))
     for f in (-1.0, -0.15, 0.15, 1.0):  # outer face, glass pair, inner face
+        px, py = cx + nx * t * f, cy + ny * t * f
+        segs.append(((px - ux * h, py - uy * h), (px + ux * h, py + uy * h)))
+    return segs
+
+
+def sliding_door_symbol(wall: Wall, o: Opening) -> list[tuple[Pt, Pt]]:
+    """Jambs plus two staggered overlapping sliding panels inside the wall."""
+    ux, uy = wall.direction
+    nx, ny = -uy, ux
+    cx, cy = o.center(wall)
+    h, t = o.width / 2, wall.thickness / 2
+    segs = []
+    for k in (-1, 1):
+        px, py = cx + k * ux * h, cy + k * uy * h
+        segs.append(((px - nx * t, py - ny * t), (px + nx * t, py + ny * t)))
+    # Two overlapping leaf tracks (55% each, offset across wall thickness)
+    p1_a = (cx - ux * h + nx * t * 0.2, cy - uy * h + ny * t * 0.2)
+    p1_b = (cx + ux * (h * 0.1) + nx * t * 0.2, cy + uy * (h * 0.1) + ny * t * 0.2)
+    p2_a = (cx - ux * (h * 0.1) - nx * t * 0.2, cy - uy * (h * 0.1) - ny * t * 0.2)
+    p2_b = (cx + ux * h - nx * t * 0.2, cy + uy * h - ny * t * 0.2)
+    segs.extend([(p1_a, p1_b), (p2_a, p2_b)])
+    return segs
+
+
+def garage_door_symbol(wall: Wall, o: Opening) -> list[tuple[Pt, Pt]]:
+    """Jambs plus a centered panel line across the wide garage opening."""
+    ux, uy = wall.direction
+    nx, ny = -uy, ux
+    cx, cy = o.center(wall)
+    h, t = o.width / 2, wall.thickness / 2
+    segs = []
+    for k in (-1, 1):
+        px, py = cx + k * ux * h, cy + k * uy * h
+        segs.append(((px - nx * t, py - ny * t), (px + nx * t, py + ny * t)))
+    for f in (-0.35, 0.35):
         px, py = cx + nx * t * f, cy + ny * t * f
         segs.append(((px - ux * h, py - uy * h), (px + ux * h, py + uy * h)))
     return segs
@@ -86,16 +159,25 @@ def plan_to_dxf(plan: Plan, out: Path) -> None:
     for o in plan.openings:
         wall = plan.wall(o.wall)
         if o.kind == "door":
+            for frame in door_frames(wall, o):
+                msp.add_lwpolyline(frame, close=True, dxfattribs=L[Category.DOOR])
             hinge, leaf, closed = door_symbol(wall, o)
+            leaf_r = math.dist(hinge, leaf)
             msp.add_line(hinge, leaf, dxfattribs=L[Category.DOOR])
             a0 = math.degrees(math.atan2(leaf[1] - hinge[1], leaf[0] - hinge[0]))
             a1 = math.degrees(math.atan2(closed[1] - hinge[1], closed[0] - hinge[0]))
             if (a1 - a0) % 360 > 180:
                 a0, a1 = a1, a0
-            msp.add_arc(hinge, o.width, a0, a1, dxfattribs=L[Category.DOOR])
+            msp.add_arc(hinge, leaf_r, a0, a1, dxfattribs=L[Category.DOOR])
         elif o.kind == "window":
             for p, q in window_symbol(wall, o):
                 msp.add_line(p, q, dxfattribs=L[Category.WINDOW])
+        elif o.kind == "sliding_door":
+            for p, q in sliding_door_symbol(wall, o):
+                msp.add_line(p, q, dxfattribs=L[Category.DOOR])
+        elif o.kind == "garage_door":
+            for p, q in garage_door_symbol(wall, o):
+                msp.add_line(p, q, dxfattribs=L[Category.DOOR])
 
     for room in plan.rooms:
         poly = Polygon(room.polygon)

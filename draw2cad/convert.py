@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -19,12 +20,18 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from draw2cad import ai
+from draw2cad.datum import DatumModel, PageTransform, lift_from_plan
+from draw2cad.datum_solver import solve_datum
+from draw2cad.dim_chains import extract_dim_chain_candidates, promote_candidates
 from draw2cad.dxf import iter_polygons, plan_to_dxf
 from draw2cad.ocr import parse_mm, read_text
 from draw2cad.openings import WallPx, find_openings
 from draw2cad.plan import DimChain, Opening, Plan, Room, Text, Wall
 from draw2cad.raster import Page, Word, load, pen_width, render_vectors
 from draw2cad.scale import PAPER_MM, Scale, initial_scale, prior_scale, refine_with_outline
+from draw2cad.scene import Scene
+from draw2cad.solver import SolveReport, solve
+from draw2cad.vector_pdf import extract_vector_pdf, vector_result_to_scene
 from draw2cad.walls import WallResult, extract_walls, remove_text
 
 STANDARDS = yaml.safe_load((Path(__file__).parent / "standards/se.yaml").read_text(encoding="utf-8"))
@@ -32,10 +39,11 @@ MAX_WALL_MM = 520
 
 ROOM_WORDS = [
     "SOVRUM", "SOV", "ALLRUM", "VARDAGSRUM", "KÖK", "MATRUM", "MATPLATS", "HALL", "ENTRÉ", "GROVENTRÉ",
-    "WC", "WC/D", "WC/BAD", "BAD", "DUSCH", "TVÄTT", "KLK", "KLÄDVÅRD", "FÖRRÅD", "GARAGE", "KONTOR",
-    "TEKNIK", "PANNRUM", "VIND", "ARBETSRUM", "BASTU", "UTERUM", "VERANDA", "GÄSTRUM", "KORRIDOR",
-    "GROVKÖK", "PENTRY", "LEKRUM", "SKAFFERI", "STÄD", "CARPORT", "WALK", "IN", "CLOSET", "RUM", "TV-RUM",
-    "FARSTU", "KLÄDKAMMARE", "TRAPPHALL", "BIBLIOTEK", "STUDIO", "ATELJÉ", "VINDSFÖRRÅD", "UTEPLATS",
+    "WC", "WC/D", "WC/BAD", "BAD", "BADRUM", "DUSCH", "TVÄTT", "KLK", "KLV", "KPR", "KAPPRUM", "KLÄDVÅRD", "FÖRRÅD",
+    "GARAGE", "KONTOR", "TEKNIK", "TEKNIKRUM", "PANNRUM", "VIND", "ARBETSRUM", "ARB", "BASTU", "UTERUM",
+    "VERANDA", "GÄSTRUM", "KORRIDOR", "GROVKÖK", "PENTRY", "LEKRUM", "SKAFFERI", "STÄD", "CARPORT",
+    "WALK", "IN", "CLOSET", "RUM", "TV-RUM", "FARSTU", "KLÄDKAMMARE", "TRAPPHALL", "BIBLIOTEK",
+    "STUDIO", "ATELJÉ", "VINDSFÖRRÅD", "UTEPLATS",
 ]
 
 
@@ -47,7 +55,7 @@ _ROOM_LOOKUP = {_plain(w): w for w in ROOM_WORDS}
 
 
 def room_spelling(text: str) -> str | None:
-    """OCR often drops Å/Ä/Ö ("TVATT"); restore the Swedish spelling for known room words."""
+    """OCR often drops Å/Ä/Ö ("TVATT") or splits short abbreviations ("KL V"); restore Swedish spelling."""
     parts = [p for p in text.replace("/", " / ").split() if p]
     fixed, known = [], 0
     for p in parts:
@@ -60,6 +68,10 @@ def room_spelling(text: str) -> str | None:
             word = _ROOM_LOOKUP[base.rstrip("0123456789")] + " " + base[len(base.rstrip("0123456789")):]
         known += word is not None
         fixed.append(word or p.upper())
+    if not known and len(parts) >= 2 and "/" not in parts:
+        joined = _plain("".join(parts)).rstrip(".:")
+        if joined in _ROOM_LOOKUP:
+            return _ROOM_LOOKUP[joined]
     if not known:
         return None
     return " ".join(fixed).replace(" / ", "/")
@@ -73,7 +85,7 @@ class Params:
     region: tuple[float, float, float, float] | None = None  # page px x0, y0, x1, y1: only this part has walls
     max_wall_mm: float = 520  # thickest wall to expect
     min_wall_mm: float = 0  # drop wall pieces thinner than this (e.g. 60 to ignore furniture lines)
-    bridge_mm: float = 3200  # widest door/window gap bridged when finding the building outline
+    bridge_mm: float = 3800  # widest door/garage-door/window gap bridged when finding the building outline
     max_door_mm: float = 1300  # widest door at a wall end
     wall_source: str = "auto"  # "auto" | "raster" | "vector" (vector PDFs only)
     wall_pens: list[float] | None = None  # vector PDFs: pen widths (pt) that draw walls; None = detect
@@ -104,6 +116,9 @@ class Result:
     warnings: list[str] = field(default_factory=list)
     wall_pens: set[float] = field(default_factory=set)  # vector PDFs: pen widths the walls use
     params: Params = field(default_factory=Params)
+    scene: Scene | None = None
+    solve_report: SolveReport | None = None
+    datum: DatumModel | None = None
 
     def to_mm(self, x: float, y: float) -> tuple[float, float]:
         H = self.page.gray.shape[0]
@@ -489,6 +504,191 @@ def _region_only(img: np.ndarray, region, fill: int = 0) -> np.ndarray:
     return out
 
 
+_ROOM_AREA_RE = re.compile(r"^(\d{1,3}[.,]\d{1,2})\s*(?:m2|m²)?$", re.I)
+
+
+def _scale_from_room_areas(res: Result) -> Scale | None:
+    """When no dimensions or scale note were found, infer mm/px from written room areas (e.g. '13,0m²')."""
+    areas: list[tuple[Point, float]] = []
+    for w in res.words:
+        m = _ROOM_AREA_RE.match(w.text.strip())
+        if m:
+            v = float(m.group(1).replace(",", "."))
+            if 1.0 <= v <= 250.0:
+                areas.append((Point(*res.to_mm(*w.center)), v))
+    if not areas or not res.plan.rooms:
+        return None
+    s0 = res.scale.mean
+    cands: list[float] = []
+    for r in res.plan.rooms:
+        poly = Polygon(r.polygon)
+        if poly.area <= 0:
+            continue
+        inside = [a for pt, a in areas if poly.contains(pt)]
+        if len(inside) != 1:
+            continue  # skip merged rooms with multiple area labels
+        area_px2 = poly.area / (s0 * s0)
+        cand = float((inside[0] * 1e6 / area_px2) ** 0.5)
+        if 0.35 * s0 <= cand <= 3.0 * s0:
+            cands.append(cand)
+    if not cands:
+        return None
+    # Take the tightest consensus cluster (within 8%) so one leaky room cannot bias the scale.
+    best_cl: list[float] = []
+    for c in cands:
+        cl = [x for x in cands if abs(x / c - 1) <= 0.08]
+        if len(cl) > len(best_cl):
+            best_cl = cl
+    if len(best_cl) >= 2 or (len(cands) == 1 and res.scale.confidence < 0.4):
+        s = float(np.median(best_cl or cands))
+        return Scale(s, s, "room areas", 0.72 if len(best_cl) >= 2 else 0.55,
+                     list(res.scale.notes) + [f"calibrated from {len(best_cl or cands)} written room area(s): {s:.3f} mm/px"],
+                     res.scale.dim_lines)
+    return None
+
+
+def sync_from_scene(res: Result, run_solver: bool = True) -> SolveReport | None:
+    """Solve `res.scene` (if requested) and recompile `res.plan` + `res.scale` from the scene graph."""
+    if res.scene is None:
+        return None
+    fp = None if res.scene.edited else footprint_mm(res)
+    rep = solve(res.scene, fallback_footprint=fp) if run_solver else res.solve_report
+    res.solve_report = rep
+    if rep is not None:
+        res.scale = Scale(
+            res.scene.sx, res.scene.sy,
+            res.scale.source, res.scale.confidence,
+            list(res.scale.notes), res.scale.dim_lines,
+        )
+    ai_rooms = None
+    if res.ai and res.ai.get("rooms"):
+        H, W = res.page.gray.shape
+        ai_rooms = [{"name": r["name"], "pt_mm": res.scene.to_mm(r["x"] * W, r["y"] * H)} for r in res.ai["rooms"]]
+    res.plan = res.scene.to_plan(fallback_footprint=fp, words=res.words, ai_rooms=ai_rooms)
+    # Keep `res.walls.footprint` synchronized with the edited SceneGraph exterior envelope so
+    # residual-diff and overview cropping reflect wall edits instead of stale raster contours.
+    if res.scene.edited and res.plan.walls:
+        H, W = res.page.gray.shape
+        union = unary_union([w.polygon() for w in res.plan.walls]).buffer(5.0, join_style="mitre")
+        filled = unary_union([Polygon(p.exterior) for p in iter_polygons(union)])
+        if not filled.is_empty:
+            new_fp = np.zeros((H, W), np.uint8)
+            for poly in iter_polygons(filled):
+                pts = np.round([res.to_px(x, y) for x, y in poly.exterior.coords]).astype(np.int32)
+                cv2.fillPoly(new_fp, [pts], 255)
+            res.walls.footprint = new_fp
+    res.plan.meta.update({
+        "scale": {"sx": res.scale.sx, "sy": res.scale.sy, "source": res.scale.source,
+                  "confidence": res.scale.confidence, "notes": res.scale.notes},
+        "style": res.walls.style, "skew_deg": res.page.skew_deg,
+    })
+    return rep
+
+
+def build_datum_model(res: Result, filename: str = "", extract_chains: bool = True) -> DatumModel:
+    """Lift `res.plan` into a face-clustered `DatumModel`, bind witness dimension chains, and solve."""
+    H, W = res.page.gray.shape
+    tr = PageTransform(
+        sx=res.scale.sx, sy=res.scale.sy, page_height_px=H, page_width_px=W,
+        rotation_deg=res.page.rotation_deg, scale_source=res.scale.source,
+        scale_locked=(res.scale.source == "user" or "known sheet size" in res.scale.source),
+    )
+    areas: list[tuple[tuple[float, float], float]] = []
+    for wd in res.words:
+        cleaned = re.sub(r"(?:m2|m²|[^\d.,])+$", "", wd.text.strip(), flags=re.I)
+        m = _ROOM_AREA_RE.match(cleaned)
+        if m:
+            v = float(m.group(1).replace(",", "."))
+            if 1.0 <= v <= 250.0:
+                areas.append((res.to_mm(*wd.center), v))
+    dm = lift_from_plan(res.plan, tr, source_filename=filename, written_areas=areas)
+    if extract_chains:
+        cands = extract_dim_chain_candidates(res.page, res.words, dm, dim_lines=res.scale.dim_lines)
+        promote_candidates(dm, cands)
+    solve_datum(dm)
+    res.datum = dm
+    return dm
+
+
+def sync_from_datum(res: Result) -> None:
+    """Re-solve `res.datum` via the lexicographic linear solver and recompile `res.plan` + `res.scene`."""
+    if res.datum is None:
+        return
+    solve_datum(res.datum)
+    res.plan = res.datum.compile_to_plan(round_mm=1.0)
+    res.scale = Scale(
+        res.datum.transform.sx, res.datum.transform.sy,
+        res.scale.source, res.scale.confidence,
+        list(res.scale.notes), res.scale.dim_lines,
+    )
+    res.plan.meta.update({
+        "scale": {"sx": res.scale.sx, "sy": res.scale.sy, "source": res.scale.source,
+                  "confidence": res.scale.confidence, "notes": res.scale.notes},
+        "style": res.walls.style, "skew_deg": res.page.skew_deg,
+    })
+    res.scene = Scene.from_result(res)
+    res.scene.edited = True
+    if res.plan.walls:
+        H, W = res.page.gray.shape
+        union = unary_union([w.polygon() for w in res.plan.walls]).buffer(5.0, join_style="mitre")
+        filled = unary_union([Polygon(p.exterior) for p in iter_polygons(union)])
+        if not filled.is_empty:
+            new_fp = np.zeros((H, W), np.uint8)
+            for poly in iter_polygons(filled):
+                pts = np.round([res.to_px(x, y) for x, y in poly.exterior.coords]).astype(np.int32)
+                cv2.fillPoly(new_fp, [pts], 255)
+            res.walls.footprint = new_fp
+
+
+_EXT_MODULE_RE = re.compile(r"^(\d{1,2})\s*/\s*(\d{1,2})(?:[A-Z]|-\d)?$", re.I)
+_NON_WINDOW_TAGS = {"FM", "ELC", "EL.C", "EL.C.", "VM", "VP"}
+
+
+def _refine_openings_with_ocr(walls_px: list[WallPx], words: list[Word], scale: Scale) -> None:
+    """Cross-check detected exterior openings against nearby Swedish module labels (e.g. 30/21, 10/21, FM)."""
+    if not words:
+        return
+    s = max(scale.mean, 1e-6)
+    max_dist_px = max(30.0, 900.0 / s)
+    for wp in walls_px:
+        b = wp.band
+        if not b.exterior or not wp.openings:
+            continue
+        kept = []
+        for o in wp.openings:
+            cmid = 0.5 * (o.c0 + o.c1)
+            ox, oy = (cmid, b.mid) if b.horizontal else (b.mid, cmid)
+            best_tag = None
+            best_d = max_dist_px + 0.5 * b.t
+            for wd in words:
+                txt = wd.text.strip().upper()
+                d = float(np.hypot(wd.center[0] - ox, wd.center[1] - oy))
+                if d > best_d:
+                    continue
+                if txt in _NON_WINDOW_TAGS:
+                    best_d, best_tag = d, ("ignore", 0, 0)
+                    continue
+                m = _EXT_MODULE_RE.match(txt)
+                if m:
+                    w_m, h_m = int(m.group(1)), int(m.group(2))
+                    if 20 <= h_m <= 25:
+                        if 22 <= w_m <= 50:
+                            best_d, best_tag = d, ("garage_door", w_m, h_m)
+                        elif 8 <= w_m <= 18:
+                            best_d, best_tag = d, ("door", w_m, h_m)
+            if best_tag is not None:
+                kind_hint = best_tag[0]
+                if kind_hint == "ignore" and o.kind == "window":
+                    continue  # drop false window over FM / ELC utility cabinet
+                if kind_hint == "garage_door" and o.kind in ("window", "opening"):
+                    o.kind = "garage_door"
+                elif kind_hint == "door" and o.kind == "window":
+                    o.kind = "door"
+                    o.side = b.outer or 1
+            kept.append(o)
+        wp.openings = kept
+
+
 def analyze_prepared(prep: Prepared, opts: Options) -> Result:
     page, words, ai_data, ai_error = prep.page, prep.words, prep.ai, prep.ai_error
     p = opts.params
@@ -509,13 +709,47 @@ def analyze_prepared(prep: Prepared, opts: Options) -> Result:
         return _erase_dim_lines(img, scale0, pw) if p.erase_dimension_lines else img
 
     def keep_walls(wr):
-        if scale0 and p.min_wall_mm:
-            wr.bands = [b for b in wr.bands if b.t * scale0.mean >= p.min_wall_mm]
+        if scale0:
+            if p.min_wall_mm:
+                wr.bands = [b for b in wr.bands if b.t * scale0.mean >= p.min_wall_mm]
+            if p.max_wall_mm:
+                wr.bands = [b for b in wr.bands if b.t * scale0.mean <= p.max_wall_mm * 1.05]
         return wr
 
     rink, rgray, rclean = _region_only(page.ink, p.region), _region_only(page.gray, p.region, 255), _region_only(clean, p.region)
+
+    # Fast, exact direct vector-PDF path: extract floating-point walls (any angle!), Bezier door
+    # arcs, and window glass lines directly into a parametric Scene without rasterizing.
+    if page.vector_paths and scale0 is not None and p.wall_source != "raster":
+        explicit_pens = set(p.wall_pens) if p.wall_pens else None
+        vres = extract_vector_pdf(
+            page, scale0, words, room_points=room_points, wall_pens=explicit_pens,
+            region=p.region, min_wall_mm=max(55.0, p.min_wall_mm),
+            max_wall_mm=p.max_wall_mm, bridge_mm=p.bridge_mm, max_door_mm=p.max_door_mm,
+        )
+        if vres is not None and vres.walls:
+            t["walls"] = time.perf_counter() - t0
+            outlines = outlines_px(vres.footprint_mask)
+            # Never perturb an exact user scale or exact vector-PDF sheet scale with raster outline boxes.
+            exact_scale = scale0.source == "user" or "known sheet size" in scale0.source
+            scale = scale0 if exact_scale else refine_with_outline(scale0, words, outlines)
+            scene = vector_result_to_scene(vres, scale, page, p.snap_to_standards, words=words)
+            wr_vec = WallResult(
+                bands=[], clean=rclean, mask=vres.footprint_mask, pen=2.0,
+                t_max=max(w.thickness_px for w in vres.walls),
+                style=vres.note, footprint=vres.footprint_mask,
+            )
+            res = Result(Plan(), page, scale, words, wr_vec, [], ai_data, ai_error, t, [],
+                         vres.wall_pens, p, scene=scene)
+            # Attach OCR texts (excluding room words handled by scene.to_plan).
+            add_texts(res.plan, res)
+            scene.texts = list(res.plan.texts)
+            sync_from_scene(res, run_solver=True)
+            build_datum_model(res, extract_chains=True)
+            return res
+
     wr = keep_walls(extract_walls(rink, rgray, words, pen, max_wall_px, erase(rclean, pen), door_px, room_points, p.cues))
-    walls_px = find_openings(wr.bands, rclean, wr.mask, pen, wr.t_max, max_door_px=max_door_px)
+    walls_px = find_openings(wr.bands, rclean, wr.mask, pen, wr.t_max, max_door_px=max_door_px, gray=rgray)
 
     vector_note = None
     vectors = [(w, pts) for w, pts in page.vectors if _in_region(p.region, *pts.mean(axis=0))]
@@ -553,10 +787,36 @@ def analyze_prepared(prep: Prepared, opts: Options) -> Result:
 
     res = Result(Plan(), page, scale, words, wr, walls_px, ai_data, ai_error, t, warnings,
                  pens if vector_note else set(), p)
+    # Strictly enforce max_wall_mm / min_wall_mm once scale is known (even on dimensionless plans),
+    # and cross-check exterior openings against nearby OCR module labels (30/21, 10/21, FM).
+    def _filter_walls_px(wlist: list[WallPx], sc: Scale) -> list[WallPx]:
+        out = wlist
+        if p.max_wall_mm:
+            out = [wp for wp in out if wp.band.t * sc.mean <= p.max_wall_mm * 1.08]
+        if p.min_wall_mm:
+            out = [wp for wp in out if wp.band.t * sc.mean >= p.min_wall_mm]
+        return out
+
+    walls_px = _filter_walls_px(walls_px, scale)
+    _refine_openings_with_ocr(walls_px, words, scale)
+    res.walls_px = walls_px
     ws = walls_to_mm(walls_px, scale, page.gray.shape[0], p.snap_to_standards)
     plan = build_plan(ws)
     res.plan = plan
     add_rooms(plan, res)
+    if scale.confidence < 0.5 and opts.user_scale is None:
+        area_scale = _scale_from_room_areas(res)
+        if area_scale is not None:
+            scale = area_scale
+            res.scale = scale
+            walls_px = _filter_walls_px(walls_px, scale)
+            _refine_openings_with_ocr(walls_px, words, scale)
+            res.walls_px = walls_px
+            ws = walls_to_mm(walls_px, scale, page.gray.shape[0], p.snap_to_standards)
+            plan = build_plan(ws)
+            res.plan = plan
+            add_rooms(plan, res)
+            warnings[:] = [w for w in warnings if "No written dimensions" not in w]
     add_texts(plan, res)
     add_other_lines(plan, res)
     add_dimensions(plan)
@@ -565,7 +825,13 @@ def analyze_prepared(prep: Prepared, opts: Options) -> Result:
     plan.meta.update({"scale": {"sx": scale.sx, "sy": scale.sy, "source": scale.source,
                                 "confidence": scale.confidence, "notes": scale.notes},
                       "style": wr.style, "skew_deg": page.skew_deg})
-    if not plan.walls:
+    # Lift into the parametric SceneGraph and run the 2D constraint solver (keeps topology
+    # watertight, enforces exact overall dimensions & room areas, and flags contradictions).
+    if plan.walls:
+        res.scene = Scene.from_result(res)
+        sync_from_scene(res, run_solver=True)
+        build_datum_model(res, extract_chains=True)
+    if not res.plan.walls:
         warnings.append("No walls were recognised.")
     return res
 
