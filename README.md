@@ -4,7 +4,7 @@ Convert scanned, photographed, hand-drawn, and printed-to-PDF floor plans into c
 
 > **Handing this repo to Claude / another developer?** Start with [CLAUDE.md](CLAUDE.md) for the complete architecture map, invariants, commands, and next-step roadmap, and [docs/parametric-redesign-plan.html](docs/parametric-redesign-plan.html) (also served at `http://127.0.0.1:8765/plan`) for the parametric CAD design spec and interactive demos.
 
-Status: **working parametric converter** — **48/48 tests passing**, mean **F1 ≈ 0.74** at 50 mm on the 12-case synthetic benchmark (naive baseline `0.09`), sub-millisecond lexicographic linear constraint solving, and automatic witness-line dimension-chain binding on vector and raster plans.
+Status: **working parametric converter** — **47/47 tests passing**, mean **F1 ≈ 0.74** at 50 mm on the 12-case synthetic benchmark (naive baseline `0.09`), sub-millisecond lexicographic linear constraint solving, and automatic witness-line dimension-chain binding on vector and raster plans.
 
 ## Highlights
 

@@ -12,7 +12,7 @@ This document is the primary handoff brief for continuing development in Claude 
 2. **Never silently fudge or clamp broken geometry.** If constraints conflict, report the minimal conflicting set (`ConflictSet`) instead of silently averaging contradictory dimensions. If a solved wall thickness violates plausible bounds, flag it in `thickness_violations` rather than clamping it. If two axes auto-merge, log the exact shift in `Axis.merge_shifts_mm`.
 3. **Keep `.d2c.json` pure data.** `draw2cad/datum.py` defines the portable IR and `lift_from_plan()` / `compile_to_plan()` round-trip; solving lives in `draw2cad/datum_solver.py` and OCR/witness extraction lives in `draw2cad/dim_chains.py`. `SolveCache` is strictly derived and never the source of truth.
 4. **Verify every geometry or solver change against both gates:**
-   - Full unit + integration suite: `.venv/bin/python -m pytest -v` (currently **48/48 passing**).
+   - Full unit + integration suite: `.venv/bin/python -m pytest -v` (currently **47/47 passing**).
    - 12-case synthetic benchmark gate: `.venv/bin/python -m bench.run --converter draw2cad.convert:convert` (currently **mean F1@50mm ≈ 0.74**).
 
 ---
@@ -21,7 +21,7 @@ This document is the primary handoff brief for continuing development in Claude 
 
 ```bash
 # Virtualenv (Linux; .venv/Scripts/python on Windows)
-.venv/bin/python -m pytest -v                                   # Full test suite (48 tests)
+.venv/bin/python -m pytest -v                                   # Full test suite (47 tests)
 .venv/bin/python -m draw2cad.web                                # Web app at http://127.0.0.1:8765
                                                                 # Architecture plan at http://127.0.0.1:8765/plan
 .venv/bin/python -m draw2cad.convert plan.pdf out.dxf --no-ai   # CLI conversion (offline)
@@ -94,7 +94,7 @@ There are currently **two** parametric representations while transitioning clean
 
 ## 4. Current Verified Baseline
 
-- **Tests (`pytest`):** **48/48 passing** (`tests/test_agent_tools.py`, `tests/test_bench.py`, `tests/test_convert.py`, `tests/test_datum_model.py`, `tests/test_scene_solver.py`, `tests/test_vector_and_preprocess.py`).
+- **Tests (`pytest`):** **47/47 passing** (`tests/test_agent_tools.py`, `tests/test_bench.py`, `tests/test_convert.py`, `tests/test_datum_model.py`, `tests/test_scene_solver.py`, `tests/test_vector_and_preprocess.py`).
 - **Real CAD PDF (`535472.pdf`):** Lifts to `17` axes (`28` walls, `0` free walls, `7` thickness classes), automatically binds & promotes **16 witness dimension chains**, solves in `< 1 ms` (`19/24` constrained, `5` DOF, `0` conflicts, `0` thickness violations).
 - **Synthetic Benchmark (`bench/`):** Mean F1@50mm `0.741` (baseline `naive` is `0.09`).
 
