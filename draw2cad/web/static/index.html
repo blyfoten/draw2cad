@@ -53,6 +53,30 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   #zoombar { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; }
   #zoombar button { padding: 4px 10px; }
+  #editbar { position: absolute; left: 12px; top: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+             background: color-mix(in srgb, var(--panel) 94%, transparent); border: 1px solid var(--line);
+             border-radius: 10px; padding: 6px 8px; box-shadow: 0 2px 10px rgba(0,0,0,.08); max-width: calc(100% - 24px); }
+  #editbar button { padding: 4px 9px; font-size: 12.5px; }
+  #editbar button.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  #editbar select, #editbar input[type=text] { font: inherit; font-size: 12px; padding: 3px 6px; border: 1px solid var(--line);
+                                               border-radius: 6px; background: var(--panel); color: var(--ink); }
+  .segrow { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; font-size: 12px;
+            border-bottom: 1px dashed var(--line); }
+  .segrow:last-child { border-bottom: 0; }
+  .segrow button { padding: 2px 7px; font-size: 11px; }
+  .drow { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 12px; }
+  .drow:last-child { border-bottom: 0; }
+  .drow-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+  .drow-vals { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .dinput { font: inherit; font-family: ui-monospace, Consolas, monospace; font-size: 12px; width: 74px;
+            padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  .dinput:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+  .dprio { font: inherit; font-size: 11px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 6px;
+           background: var(--bg); color: var(--ink); cursor: pointer; }
+  .dprio.hard { border-color: #16a34a; color: #15803d; }
+  .dprio.soft { border-color: #d97706; color: #b45309; }
+  .dprio.reference { border-color: var(--muted); color: var(--muted); }
+  #viewer.editing { cursor: crosshair; }
   aside { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 14px 16px 24px; }
   aside section { padding: 12px 0; border-bottom: 1px solid var(--line); }
   aside section:last-child { border-bottom: 0; }
@@ -100,6 +124,7 @@
     <input type="checkbox" id="useai" checked> AI assist</label>
   <span id="pagepick" class="hidden muted small">Page <input type="number" id="page" min="1" value="1" style="width:60px"></span>
   <div class="spacer"></div>
+  <a class="btn small" href="/plan" target="_blank" style="text-decoration:none" title="Open the Parametric Datum CAD Architecture Plan">Plan</a>
   <span id="fname" class="muted small"></span>
 </header>
 <main>
@@ -114,6 +139,16 @@
       </div>
     </div>
     <div id="busy"><div><div class="spinner"></div><div id="busytext">Reading the drawing…</div></div></div>
+    <div id="editbar" class="hidden">
+      <button data-tool="pan" class="active" title="Pan and zoom">Pan</button>
+      <button data-tool="wall" title="Click two points to add an ink-snapped wall">+ Wall</button>
+      <button data-tool="opening" title="Click on a wall to add a door, window or sliding door">+ Opening</button>
+      <button data-tool="fixture" title="Click near a wall to place a wardrobe, counter or stair">+ Fixture</button>
+      <button data-tool="dim" title="Click two walls to lock an exact distance (mm) with the solver">Dim</button>
+      <button data-tool="delete" title="Click a wall to remove it">Delete</button>
+      <span id="toolopts" class="row small"></span>
+      <button id="undobtn" disabled title="Undo last edit (Ctrl+Z)">Undo</button>
+    </div>
     <div id="zoombar" class="hidden"><button id="zin">+</button><button id="zout">−</button><button id="zfit">Fit</button></div>
   </div>
   <aside id="side">
@@ -135,6 +170,11 @@ let visible = new Set(["wall_ext", "wall_int", "door", "window", "room", "dimens
 let view = { x: 0, y: 0, k: 1 };
 let calib = null;         // {p1, p2} while calibrating
 let imgOpacity = 0.55;
+let residualMode = false;
+let showAxes = false;
+let tool = "pan";         // "pan" | "wall" | "opening" | "fixture" | "dim" | "delete"
+let draft = null;         // in-progress interactive CAD click state
+let toolCfg = { thick: 95, exterior: false, openKind: "door", module: "ID-9M", fixKind: "wardrobe_row", fixCount: 4 };
 
 // ---------- upload ----------
 $("open").onclick = $("open2").onclick = () => $("file").click();
@@ -178,16 +218,23 @@ function show(data, fresh) {
   job = data;
   $("empty").classList.add("hidden");
   $("zoombar").classList.remove("hidden");
+  $("editbar").classList.remove("hidden");
+  $("undobtn").disabled = !data.can_undo;
+  renderToolOpts();
   $("pagepick").classList.toggle("hidden", data.pages <= 1);
   const img = $("img");
   const done = () => { busy(false); if (fresh) fit(); draw(); renderSide(); };
+  const imgUrl = residualMode ? `/api/jobs/${data.id}/residual.png?t=${Date.now()}` : `/api/jobs/${data.id}/image.png`;
   if (fresh) {
     img.onload = done;
-    img.src = `/api/jobs/${data.id}/image.png`;
+    img.src = imgUrl;
     img.style.width = data.width + "px";
     img.style.height = data.height + "px";
-  } else done();
-  img.style.opacity = imgOpacity;
+  } else {
+    if (residualMode) img.src = imgUrl;
+    done();
+  }
+  img.style.opacity = residualMode ? 0.95 : imgOpacity;
   const svg = $("svg");
   svg.setAttribute("width", data.width);
   svg.setAttribute("height", data.height);
@@ -219,6 +266,9 @@ function draw() {
         const d = item.rings.map(r => "M" + r.map(p => p.join(",")).join("L") + "Z").join("");
         el("path", { d, fill: color, "fill-opacity": 0.35, stroke: color, "stroke-width": sw, "fill-rule": "evenodd" }, g);
       } else if (item.type === "door") {
+        for (const f of (item.frames || [])) {
+          el("polygon", { points: pts(f), fill: color, "fill-opacity": 0.25, stroke: color, "stroke-width": sw * 0.9 }, g);
+        }
         const [hx, hy] = item.hinge, [lx, ly] = item.leaf, [cx, cy] = item.closed;
         const cross = (lx - hx) * (cy - hy) - (ly - hy) * (cx - hx);
         el("line", { x1: hx, y1: hy, x2: lx, y2: ly, stroke: color, "stroke-width": sw * 1.3 }, g);
@@ -252,11 +302,41 @@ function draw() {
       }
     }
   }
+  if (showAxes && job.datum?.axes?.length) {
+    const g = el("g", { "data-layer": "datum_axes" }, svg);
+    const colors = { pinned: "#0d9488", constrained: "#16a34a", image_anchored: "#d97706", conflict: "#dc2626" };
+    const dash = `${6 / view.k},${4 / view.k}`;
+    for (const ax of job.datum.axes) {
+      const col = colors[ax.status] || "#d97706";
+      if (ax.orientation === "v") {
+        el("line", { x1: ax.px, y1: 0, x2: ax.px, y2: job.height, stroke: col, "stroke-width": sw * 0.85, "stroke-dasharray": dash }, g);
+        const t = el("text", { x: ax.px + 4 / view.k, y: 14 / view.k, fill: col, "font-size": 11 / view.k, "font-weight": 700 }, g);
+        t.textContent = ax.id;
+      } else {
+        el("line", { x1: 0, y1: ax.px, x2: job.width, y2: ax.px, stroke: col, "stroke-width": sw * 0.85, "stroke-dasharray": dash }, g);
+        const t = el("text", { x: 6 / view.k, y: ax.px - 4 / view.k, fill: col, "font-size": 11 / view.k, "font-weight": 700 }, g);
+        t.textContent = ax.id;
+      }
+    }
+  }
   if (calib) {
     const g = el("g", {}, svg);
     const r = 5 / view.k;
     for (const p of [calib.p1, calib.p2].filter(Boolean)) el("circle", { cx: p[0], cy: p[1], r, fill: "var(--accent)" }, g);
     if (calib.p1 && calib.p2) el("line", { x1: calib.p1[0], y1: calib.p1[1], x2: calib.p2[0], y2: calib.p2[1], stroke: "var(--accent)", "stroke-width": 2 / view.k }, g);
+  }
+  if (draft) {
+    const g = el("g", {}, svg);
+    const r = 5 / view.k;
+    if (draft.p1) el("circle", { cx: draft.p1[0], cy: draft.p1[1], r, fill: "var(--accent)" }, g);
+    if (draft.p1 && draft.cur) {
+      el("line", { x1: draft.p1[0], y1: draft.p1[1], x2: draft.cur[0], y2: draft.cur[1],
+                   stroke: "var(--accent)", "stroke-width": 2.5 / view.k, "stroke-dasharray": `${6 / view.k},${4 / view.k}` }, g);
+    }
+    if (draft.wallA) {
+      const w = (job.walls_meta || []).find(x => x.id === draft.wallA);
+      if (w) el("line", { x1: w.a[0], y1: w.a[1], x2: w.b[0], y2: w.b[1], stroke: "var(--accent)", "stroke-width": 4 / view.k }, g);
+    }
   }
 }
 
@@ -275,9 +355,12 @@ function renderSide() {
       <h3>Download</h3>
       <div class="row">
         <a class="btn primary" id="dl" href="/api/jobs/${j.id}/drawing.dxf">Download DXF</a>
-        <label class="toggle small"><input type="checkbox" id="dlvis"> only visible layers</label>
+        <a class="btn" id="dldatum" href="/api/jobs/${j.id}/scene.d2c.json" style="text-decoration:none" title="Portable parametric datum CAD scene (.d2c.json v1)">.d2c.json</a>
       </div>
-      <div class="small muted" style="margin-top:6px">Millimetres, 1 unit = 1 mm. Open in AutoCAD, BricsCAD, LibreCAD or QCAD; save as DWG from there.</div>
+      <div class="row" style="margin-top:6px">
+        <label class="toggle small"><input type="checkbox" id="dlvis"> DXF: only visible layers</label>
+      </div>
+      <div class="small muted" style="margin-top:6px">Millimetres, 1 unit = 1 mm. Open DXF in AutoCAD, BricsCAD, LibreCAD or QCAD; .d2c.json preserves axes &amp; constraints.</div>
     </section>
     ${j.warnings.map(w => `<div class="note warn">${esc(w)}</div>`).join("")}
     <section>
@@ -311,7 +394,73 @@ function renderSide() {
         </label>`).join("")}
       <div style="margin-top:10px" class="small muted">Original drawing opacity</div>
       <input type="range" id="opacity" min="0" max="1" step="0.05" value="${imgOpacity}">
+      <label class="toggle small" style="margin-top:8px" title="Green = explained ink, Red = unexplained drawing ink, Blue = phantom model">
+        <input type="checkbox" id="resmode" ${residualMode ? "checked" : ""}> Explain-away residual diff</label>
+      ${j.datum ? `<label class="toggle small" style="margin-top:6px" title="Teal = pinned, Green = constrained, Amber = image-anchored, Red = conflict">
+        <input type="checkbox" id="axesmode" ${showAxes ? "checked" : ""}> Show datum axes (DOF)</label>` : ""}
     </section>
+    ${j.datum ? `
+    <section>
+      <h3>Parametric Datum &amp; Constraints</h3>
+      <div class="row small">
+        <span class="badge">${j.datum.rank_hard}/${j.datum.total_vars} constrained</span>
+        <span class="badge">${j.datum.remaining_dof} DOF</span>
+        <span class="muted">${j.datum.solve_ms} ms</span>
+      </div>
+      <div class="small muted" style="margin-top:4px">${j.datum.axes_count} axes · ${j.datum.walls_count} walls${j.datum.free_walls_count ? ` · ${j.datum.free_walls_count} free` : ""} · ${j.datum.constraints.length} constraints</div>
+      ${(j.datum.conflicts || []).map(c => `<div class="note err small">${esc(c.message)}</div>`).join("")}
+      ${(j.datum.thickness_violations || []).map(v => `<div class="note warn small">${esc(v)}</div>`).join("")}
+      ${j.datum.constraints.length ? `
+        <div class="small muted" style="margin-top:8px">Edit any dimension (mm, m, or ft/in) and press Enter to re-solve connected walls:</div>
+        <div style="margin-top:4px; max-height:240px; overflow-y:auto">${j.datum.constraints.map(c => `
+          <div class="drow">
+            <div class="drow-top">
+              <span title="${esc(c.stops_label)}"><b>${esc(c.id)}</b> <span class="muted">${esc(c.stops_label.slice(0, 26))}${c.stops_label.length > 26 ? "…" : ""}</span></span>
+              <span class="row" style="gap:4px">
+                <select class="dprio ${esc(c.priority)}" data-dprio="${esc(c.id)}" title="Constraint priority">
+                  <option value="hard" ${c.priority === "hard" ? "selected" : ""}>hard</option>
+                  <option value="soft" ${c.priority === "soft" ? "selected" : ""}>soft</option>
+                  <option value="reference" ${c.priority === "reference" ? "selected" : ""}>ref</option>
+                </select>
+                <button data-ddel="${esc(c.id)}" title="Remove constraint" style="padding:1px 5px;font-size:11px">×</button>
+              </span>
+            </div>
+            <div class="drow-vals">
+              ${c.values_mm.map((v, idx) => `
+                <input type="text" class="dinput" data-dcid="${esc(c.id)}" data-didx="${idx}" value="${Math.round(v)}" title="Press Enter to apply (${esc(c.id)} segment ${idx + 1})">`).join(`<span class="muted">+</span>`)}
+              <span class="muted">mm · err ${c.residual_mm >= 0 ? "+" : ""}${c.residual_mm}</span>
+            </div>
+          </div>`).join("")}</div>`
+        : `<div class="small muted" style="margin-top:6px">No witness dimension chains bound yet. Use the Dim tool or AI agent to add constraints.</div>`}
+      ${j.datum.thickness_classes?.length ? `
+        <details style="margin-top:8px"><summary>Wall thickness classes (${j.datum.thickness_classes.length})</summary>
+          <div style="margin-top:6px">${j.datum.thickness_classes.map(tc => `
+            <div class="segrow">
+              <span><b>${esc(tc.id)}</b> <span class="muted">${esc(tc.role)}</span></span>
+              <span class="row" style="gap:4px">
+                <input type="text" class="dinput" style="width:62px" data-dtcid="${esc(tc.id)}" value="${Math.round(tc.value_mm)}" title="Press Enter to change wall thickness class">
+                <span class="muted">mm</span>
+              </span>
+            </div>`).join("")}</div>
+        </details>` : ""}
+    </section>` : ""}
+    ${j.residual || (j.solver && j.solver.contradictions?.length) ? `
+    <section>
+      <h3>Solver &amp; residuals</h3>
+      ${j.residual ? `<div class="row small"><span class="badge">${j.residual.explained_pct}% ink explained</span>
+        <span class="muted">${j.residual.unexplained_segments.length} unexplained · ${j.residual.phantom_walls.length} phantom</span></div>` : ""}
+      ${(j.solver?.contradictions || []).slice(0, 6).map(c => `<div class="note warn small">${esc(c.message)}</div>`).join("")}
+      ${j.residual?.unexplained_segments?.length ? `
+        <div class="small muted" style="margin-top:8px">Top unexplained red strokes (1-click convert):</div>
+        <div>${j.residual.unexplained_segments.slice(0, 5).map((s, idx) => `
+          <div class="segrow">
+            <span>${esc(s.orientation)} ${(s.length_mm / 1000).toFixed(2)}m ${s.room ? `<span class="muted">in ${esc(s.room.slice(0, 18))}</span>` : ""}</span>
+            <span class="row" style="gap:4px">
+              <button data-zoom-seg="${idx}">Zoom</button>
+              <button data-wall-seg="${idx}" class="primary">+ Wall</button>
+            </span>
+          </div>`).join("")}</div>` : ""}
+    </section>` : ""}
     <section>
       <h3>Rooms</h3>
       ${j.rooms.length ? `<div class="rooms">${j.rooms.map(r => `<span>${esc(r.name)}</span><span class="muted">${r.area.toString().replace(".", ",")} m²</span>`).join("")}</div>`
@@ -319,22 +468,37 @@ function renderSide() {
     </section>
     <section>
       <h3>AI agent</h3>
-      <div class="small muted">Claude Opus looks at the result over the drawing, tunes the conversion and fixes what it
-        can, step by step. Takes a few minutes.</div>
+      <div class="small muted">An AI architect inspects the overlay &amp; explain-away residual diff, tunes parameters,
+        and refines walls, openings, fixtures and constraints step by step.</div>
       <div class="row" style="margin-top:8px">
         <select id="backend" ${agentState.running ? "disabled" : ""} style="font:inherit;padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
+          <option value="agy-neon" ${backendChoice === "agy-neon" ? "selected" : ""} ${server.agy?.available ? "" : "disabled"}>Antigravity CLI (Gemini 4 Neon High)</option>
+          <option value="agy-neon-xhigh" ${backendChoice === "agy-neon-xhigh" ? "selected" : ""} ${server.agy?.available ? "" : "disabled"}>Antigravity CLI (Gemini 4 Neon XHigh)</option>
           <option value="claude-code" ${backendChoice === "claude-code" ? "selected" : ""} ${server.claude_code?.available ? "" : "disabled"}>Claude Code (your subscription)</option>
           <option value="api" ${backendChoice === "api" ? "selected" : ""} ${server.ai_available ? "" : "disabled"}>Anthropic API (credits)</option>
         </select>
         <button class="primary" id="agentbtn" ${agentState.running ? "disabled" : ""}>${agentState.running ? "Agent working…" : "Improve with AI agent"}</button>
         ${agentState.cost_usd != null ? `<span class="muted small">~$${agentState.cost_usd}</span>` : ""}
       </div>
-      <div class="small muted" style="margin-top:4px">${server.claude_code?.available
-        ? `Claude Code: logged in as ${esc(server.claude_code.account || "")}; usage counts against your plan's limits.`
-        : `Claude Code not usable: ${esc(server.claude_code?.reason || "unknown")}.`}</div>
+      <div class="small muted" style="margin-top:4px">${
+        backendChoice.startsWith("agy")
+          ? (server.agy?.available ? `Antigravity CLI: ready (${esc(backendChoice === "agy-neon-xhigh" ? "gemini-4-neon-xhigh" : "gemini-4-neon-high")}).` : `Antigravity CLI not usable: ${esc(server.agy?.reason || "unknown")}.`)
+          : (server.claude_code?.available ? `Claude Code: logged in as ${esc(server.claude_code.account || "")}; usage counts against your plan's limits.` : `Claude Code not usable: ${esc(server.claude_code?.reason || "unknown")}.`)
+      }</div>
       ${agentState.summary ? `<div class="note ${agentState.quality === "poor" ? "warn" : ""}" style="background:var(--bg)"><b>${esc(agentState.quality || "")}</b>: ${md(agentState.summary)}</div>` : ""}
-      ${agentState.feedback_dir ? `<div class="small muted">Tool feedback and problem crops saved in <code>${esc(agentState.feedback_dir)}</code>
-        (summary: <code>python -m draw2cad.feedback</code>).</div>` : ""}
+      ${(agentState.tool_feedback || (agentState.issues && agentState.issues.length)) ? `
+        <details open style="margin-top:8px">
+          <summary><b>Dev-team feedback (API &amp; tools)</b>${agentState.issues?.length ? ` · ${agentState.issues.length} issue${agentState.issues.length === 1 ? "" : "s"}` : ""}</summary>
+          ${agentState.tool_feedback ? `<div class="note small" style="background:var(--bg);margin-top:6px">${md(agentState.tool_feedback)}</div>` : ""}
+          ${(agentState.issues || []).map(it => `
+            <div class="note small" style="background:var(--bg);margin-top:6px">
+              <div class="row"><span class="badge">${esc(it.category || "issue")}</span><span class="muted">${esc(it.severity || "")}</span></div>
+              <div style="margin-top:4px"><b>Problem:</b> ${esc(it.problem || "")}</div>
+              ${it.suggestion ? `<div style="margin-top:2px"><b>Suggestion:</b> ${esc(it.suggestion)}</div>` : ""}
+            </div>`).join("")}
+        </details>` : ""}
+      ${agentState.feedback_dir ? `<div class="small muted" style="margin-top:6px">Saved in <code>${esc(agentState.feedback_dir)}/dev_feedback.md</code>
+        (all runs: <code>feedback/REPORT.md</code>).</div>` : ""}
       <ol class="agentlog" id="agentlog">${agentState.events.map(fmtEvent).join("")}</ol>
     </section>
     <section>
@@ -343,21 +507,67 @@ function renderSide() {
     </section>
     <section>
       <h3>Drawing</h3>
-      <div class="small muted">${j.width} × ${j.height} px · walls look ${esc(j.style)} · straightened ${j.skew}° ·
+      <div class="small muted">${j.width} × ${j.height} px · walls look ${esc(j.style)} · straightened ${j.skew}°${j.rotation_deg ? ` · rotated ${j.rotation_deg}°` : ""}${j.dewarped ? " · dewarped" : ""} ·
         ${Object.entries(j.timings).map(([k, v]) => `${k} ${v}s`).join(", ")}</div>
     </section>`;
 
   $("dlvis").onchange = updateDownloadLink;
   updateDownloadLink();
   $("agentbtn").onclick = startAgent;
-  $("backend").onchange = (e) => { backendChoice = e.target.value; };
+  $("backend").onchange = (e) => { backendChoice = e.target.value; renderSide(); };
   const log = $("agentlog");
   if (log) log.scrollTop = log.scrollHeight;
   $("side").querySelectorAll(".layer input").forEach(cb => cb.onchange = () => {
     cb.checked ? visible.add(cb.dataset.key) : visible.delete(cb.dataset.key);
     draw(); updateDownloadLink();
   });
-  $("opacity").oninput = (e) => { imgOpacity = +e.target.value; $("img").style.opacity = imgOpacity; };
+  $("opacity").oninput = (e) => { imgOpacity = +e.target.value; if (!residualMode) $("img").style.opacity = imgOpacity; };
+  $("resmode").onchange = (e) => {
+    residualMode = e.target.checked;
+    $("img").src = residualMode ? `/api/jobs/${job.id}/residual.png?t=${Date.now()}` : `/api/jobs/${job.id}/image.png`;
+    $("img").style.opacity = residualMode ? 0.95 : imgOpacity;
+  };
+  if ($("axesmode")) {
+    $("axesmode").onchange = (e) => { showAxes = e.target.checked; draw(); };
+  }
+  $("side").querySelectorAll("[data-dcid]").forEach(inp => {
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runDatumEdit({ op: "set_constraint_value", id: inp.dataset.dcid, index: +inp.dataset.didx, value: inp.value.trim() });
+      }
+    };
+  });
+  $("side").querySelectorAll("[data-dprio]").forEach(sel => {
+    sel.onchange = () => runDatumEdit({ op: "set_constraint_priority", id: sel.dataset.dprio, priority: sel.value });
+  });
+  $("side").querySelectorAll("[data-ddel]").forEach(btn => {
+    btn.onclick = () => runDatumEdit({ op: "delete_constraint", id: btn.dataset.ddel });
+  });
+  $("side").querySelectorAll("[data-dtcid]").forEach(inp => {
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runDatumEdit({ op: "set_thickness_class", id: inp.dataset.dtcid, value: inp.value.trim() });
+      }
+    };
+  });
+  $("side").querySelectorAll("[data-zoom-seg]").forEach(btn => btn.onclick = () => {
+    const s = job.residual.unexplained_segments[+btn.dataset.zoomSeg];
+    if (!s) return;
+    const cx = 0.5 * (s.p0_px[0] + s.p1_px[0]), cy = 0.5 * (s.p0_px[1] + s.p1_px[1]);
+    const r = viewer.getBoundingClientRect();
+    view.k = Math.min(4, Math.max(view.k, 1.8));
+    view.x = r.width / 2 - cx * view.k;
+    view.y = r.height / 2 - cy * view.k;
+    apply(); draw();
+  });
+  $("side").querySelectorAll("[data-wall-seg]").forEach(btn => btn.onclick = () => {
+    const s = job.residual.unexplained_segments[+btn.dataset.wallSeg];
+    if (!s) return;
+    runEdit([{ op: "add_wall", x0: s.p0_px[0], y0: s.p0_px[1], x1: s.p1_px[0], y1: s.p1_px[1],
+               thickness_mm: toolCfg.thick, exterior: false, snap_to_ink: true }]);
+  });
   $("calbtn").onclick = () => { calib = calib ? null : {}; viewer.classList.toggle("calibrating", !!calib); renderSide(); draw(); };
   if ($("resetbtn")) $("resetbtn").onclick = () => rescale(`/api/jobs/${job.id}/reset-scale`, null);
   if ($("calgo")) {
@@ -372,10 +582,10 @@ function renderSide() {
 }
 
 // ---------- agent ----------
-let agentState = { running: false, events: [], version: 0 };
+let agentState = { running: false, events: [], version: 0, tool_feedback: null, issues: [] };
 let agentTimer = null;
 let server = {};          // /api/status: which agent backends are usable
-let backendChoice = "api";
+let backendChoice = "agy-neon";
 
 function fmtEvent(e) {
   if (e.type === "say") return `<li>${esc(e.text)}</li>`;
@@ -470,13 +680,114 @@ $("zout").onclick = () => { const r = viewer.getBoundingClientRect(); zoomAt(1 /
 $("zfit").onclick = fit;
 window.addEventListener("resize", () => job && fit());
 
+// ---------- interactive parametric CAD editing ----------
+function setTool(t) {
+  tool = t;
+  draft = null;
+  if (t !== "pan" && calib) { calib = null; viewer.classList.remove("calibrating"); renderSide(); }
+  viewer.classList.toggle("editing", t !== "pan");
+  $("editbar").querySelectorAll("button[data-tool]").forEach(b => b.classList.toggle("active", b.dataset.tool === t));
+  renderToolOpts();
+  draw();
+}
+$("editbar").querySelectorAll("button[data-tool]").forEach(b => b.onclick = () => setTool(b.dataset.tool));
+$("undobtn").onclick = async () => {
+  if (!job || !job.can_undo) return;
+  busy(true, "Undoing edit…");
+  try {
+    const r = await fetch(`/api/jobs/${job.id}/undo`, { method: "POST" });
+    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    show(await r.json(), false);
+  } catch (err) { busy(false); alert(err.message); }
+};
+window.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && job?.can_undo) { e.preventDefault(); $("undobtn").click(); }
+  if (e.key === "Escape") { draft = null; setTool("pan"); }
+});
+
+function renderToolOpts() {
+  const elOpts = $("toolopts");
+  if (!elOpts) return;
+  if (tool === "wall") {
+    elOpts.innerHTML = `<select id="optThick"><option value="95" ${toolCfg.thick===95?"selected":""}>95 mm</option>
+      <option value="120" ${toolCfg.thick===120?"selected":""}>120 mm</option>
+      <option value="145" ${toolCfg.thick===145?"selected":""}>145 mm</option>
+      <option value="350" ${toolCfg.thick===350?"selected":""}>350 mm</option></select>
+      <label class="toggle small"><input type="checkbox" id="optExt" ${toolCfg.exterior?"checked":""}> ext</label>`;
+    $("optThick").onchange = (e) => { toolCfg.thick = +e.target.value; };
+    $("optExt").onchange = (e) => { toolCfg.exterior = e.target.checked; };
+  } else if (tool === "opening") {
+    elOpts.innerHTML = `<select id="optO"><option value="door" ${toolCfg.openKind==="door"?"selected":""}>Door</option>
+      <option value="window" ${toolCfg.openKind==="window"?"selected":""}>Window</option>
+      <option value="sliding_door" ${toolCfg.openKind==="sliding_door"?"selected":""}>Sliding</option>
+      <option value="garage_door" ${toolCfg.openKind==="garage_door"?"selected":""}>Garage</option></select>
+      <input type="text" id="optMod" value="${esc(toolCfg.module)}" style="width:78px" title="Swedish module (9M, 10/15, 30M) or mm">`;
+    $("optO").onchange = (e) => { toolCfg.openKind = e.target.value; };
+    $("optMod").onchange = (e) => { toolCfg.module = e.target.value; };
+  } else if (tool === "fixture") {
+    elOpts.innerHTML = `<select id="optF"><option value="wardrobe_row">Wardrobes</option><option value="counter">Counter 600</option>
+      <option value="appliance_row">Appliances</option><option value="stair">Stair</option><option value="chimney">Chimney</option></select>`;
+    $("optF").value = toolCfg.fixKind;
+    $("optF").onchange = (e) => { toolCfg.fixKind = e.target.value; };
+  } else if (tool === "dim") {
+    elOpts.innerHTML = `<span class="muted">${draft?.wallA ? `Selected ${draft.wallA} → click 2nd wall` : "Click 1st wall"}</span>`;
+  } else {
+    elOpts.innerHTML = "";
+  }
+}
+
+function nearestWall(p) {
+  let best = null, bestD = 25 / view.k + 12;
+  for (const w of (job?.walls_meta || [])) {
+    const [x1, y1] = w.a, [x2, y2] = w.b;
+    const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((p[0] - x1) * dx + (p[1] - y1) * dy) / l2));
+    const d = Math.hypot(p[0] - (x1 + t * dx), p[1] - (y1 + t * dy));
+    if (d < bestD) { bestD = d; best = w; }
+  }
+  return best;
+}
+
+async function runEdit(actions) {
+  if (!job) return;
+  busy(true, "Updating scene & solving constraints…");
+  try {
+    const r = await fetch(`/api/jobs/${job.id}/edit`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actions }),
+    });
+    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    draft = null;
+    show(await r.json(), false);
+  } catch (err) { busy(false); alert(err.message); }
+}
+
+async function runDatumEdit(payload) {
+  if (!job) return;
+  busy(true, "Re-solving parametric datum constraints…");
+  try {
+    const r = await fetch(`/api/jobs/${job.id}/datum/edit`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+    show(await r.json(), false);
+  } catch (err) { busy(false); alert(err.message); }
+}
+
 let drag = null;
 viewer.addEventListener("pointerdown", (e) => {
-  if (!job || e.target.closest("#zoombar")) return;
+  if (!job || e.target.closest("#zoombar") || e.target.closest("#editbar")) return;
   drag = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
   viewer.setPointerCapture(e.pointerId);
 });
 viewer.addEventListener("pointermove", (e) => {
+  const r = viewer.getBoundingClientRect();
+  const p = [(e.clientX - r.left - view.x) / view.k, (e.clientY - r.top - view.y) / view.k];
+  if (tool === "wall" && draft?.p1) {
+    // Ortho preview snap when near horizontal or vertical.
+    const dx = Math.abs(p[0] - draft.p1[0]), dy = Math.abs(p[1] - draft.p1[1]);
+    draft.cur = dx < 0.12 * dy ? [draft.p1[0], p[1]] : (dy < 0.12 * dx ? [p[0], draft.p1[1]] : p);
+    draw();
+  }
   if (!drag) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   if (Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; viewer.classList.add("dragging"); }
@@ -484,17 +795,46 @@ viewer.addEventListener("pointermove", (e) => {
 });
 viewer.addEventListener("pointerup", (e) => {
   const d = drag; drag = null; viewer.classList.remove("dragging");
-  if (!d || d.moved || !calib) return;
+  if (!d || d.moved) return;
   const r = viewer.getBoundingClientRect();
   const p = [(e.clientX - r.left - view.x) / view.k, (e.clientY - r.top - view.y) / view.k];
-  if (!calib.p1 || calib.p2) { calib = { p1: p }; } else { calib.p2 = p; }
-  draw(); renderSide();
+  if (calib) {
+    if (!calib.p1 || calib.p2) { calib = { p1: p }; } else { calib.p2 = p; }
+    draw(); renderSide();
+    return;
+  }
+  if (tool === "wall") {
+    if (!draft?.p1) { draft = { p1: p, cur: p }; draw(); }
+    else {
+      const q = draft.cur || p;
+      runEdit([{ op: "add_wall", x0: draft.p1[0], y0: draft.p1[1], x1: q[0], y1: q[1],
+                 thickness_mm: toolCfg.thick, exterior: toolCfg.exterior, snap_to_ink: true }]);
+    }
+  } else if (tool === "opening") {
+    runEdit([{ op: "add_opening", kind: toolCfg.openKind, x: p[0], y: p[1], module: toolCfg.module }]);
+  } else if (tool === "fixture") {
+    runEdit([{ op: "place_fixture", kind: toolCfg.fixKind, x: p[0], y: p[1], count: toolCfg.fixCount, length_mm: 1800, depth_mm: 600 }]);
+  } else if (tool === "delete") {
+    const w = nearestWall(p);
+    if (w) runEdit([{ op: "remove_walls", ids: [w.id] }]);
+  } else if (tool === "dim") {
+    const w = nearestWall(p);
+    if (!w) return;
+    if (!draft?.wallA) { draft = { wallA: w.id }; renderToolOpts(); draw(); }
+    else if (draft.wallA !== w.id) {
+      const val = prompt(`Exact distance (mm) between ${draft.wallA} and ${w.id} (center-to-center):`, "3000");
+      const mm = val ? +val : 0;
+      if (mm > 0) runEdit([{ op: "add_constraint", kind: "distance", wall_a: draft.wallA, face_a: "center", wall_b: w.id, face_b: "center", mm }]);
+      else { draft = null; renderToolOpts(); draw(); }
+    }
+  }
 });
 
 fetch("/api/status").then(r => r.json()).then(s => {
   server = s;
-  backendChoice = s.claude_code?.available ? "claude-code" : "api";
+  backendChoice = s.default_backend || (s.agy?.available ? "agy-neon" : (s.claude_code?.available ? "claude-code" : "api"));
   if (!s.ai_available) { $("useai").checked = false; $("useai").parentElement.title = "No ANTHROPIC_API_KEY configured"; }
+  if (job) renderSide();
 }).catch(() => {});
 </script>
 </body>

@@ -157,11 +157,140 @@ def build_report(root: Path = ROOT) -> Path:
     return out
 
 
+def write_run_report(run_dir: Path) -> Path:
+    """Write a standalone `dev_feedback.md` for a single agent run so dev-team tool feedback is easy to read."""
+    records = _load(run_dir)
+    start = next((r for r in records if r.get("event") == "start"), {})
+    finish = next((r for r in reversed(records) if r.get("event") == "finish"), {})
+    issues = [r for r in records if r.get("event") == "issue"]
+    tool_issues = [r for r in issues if r.get("category") == "tools"]
+    pipe_issues = [r for r in issues if r.get("category") != "tools"]
+    edits = [r for r in records if r.get("event") == "edit"]
+
+    lines = [
+        f"# Developer Feedback — {start.get('drawing', run_dir.name)}",
+        "",
+        f"- **Backend:** `{start.get('backend', 'unknown')}`",
+        f"- **Time:** {start.get('time', '')}",
+        f"- **Quality:** {finish.get('quality', 'unknown')}",
+        f"- **Runs / Manual edits / Reported issues:** {finish.get('runs', '?')} / {len(edits)} / {len(issues)}",
+        "",
+        "## Agent feedback to the API & tools dev team",
+        "",
+        finish.get("tool_feedback") or "(No tool_feedback submitted.)",
+        "",
+    ]
+    if tool_issues:
+        lines += ["## Tool & API shortcomings (`category=tools`)", ""]
+        for r in tool_issues:
+            lines += [
+                f"### [{r.get('severity', 'minor')}] {r.get('problem', '')[:100]}",
+                "",
+                f"- **Shortcoming:** {r.get('problem', '')}",
+                f"- **Expected / desired behavior:** {r.get('expected', '')}",
+                f"- **Suggested improvement:** {r.get('suggestion', '')}",
+                "",
+            ]
+    if pipe_issues:
+        lines += ["## Pipeline shortcomings", ""]
+        for r in pipe_issues:
+            cat = CATEGORIES.get(r.get("category", "other"), r.get("category", "other"))
+            lines += [
+                f"### [{cat} · {r.get('severity', 'minor')}] {r.get('problem', '')[:100]}",
+                "",
+                f"- **Problem:** {r.get('problem', '')}",
+                f"- **Expected:** {r.get('expected', '')}",
+                f"- **Suggestion:** {r.get('suggestion', '')}",
+                "",
+            ]
+    out = run_dir / "dev_feedback.md"
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+def latest_feedback(root: Path = ROOT, limit: int = 10) -> list[dict]:
+    """Return structured dev-team feedback from the most recent agent runs."""
+    if not root.exists():
+        return []
+    runs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)[:limit]
+    out = []
+    for run in runs:
+        records = _load(run)
+        if not records:
+            continue
+        start = next((r for r in records if r.get("event") == "start"), {})
+        finish = next((r for r in reversed(records) if r.get("event") == "finish"), {})
+        issues = [
+            {k: r.get(k) for k in ("category", "severity", "problem", "expected", "suggestion", "region")}
+            for r in records if r.get("event") == "issue"
+        ]
+        out.append({
+            "run": run.name,
+            "dir": str(run),
+            "drawing": start.get("drawing", run.name),
+            "backend": start.get("backend", "unknown"),
+            "time": start.get("time"),
+            "quality": finish.get("quality"),
+            "summary": finish.get("summary"),
+            "tool_feedback": finish.get("tool_feedback"),
+            "issues": issues,
+        })
+    return out
+
+
+def triage_summary(root: Path = ROOT, limit: int = 10) -> str:
+    """Produce a concise prioritized backlog from recent agent runs for self-improvement cycles."""
+    runs = latest_feedback(root=root, limit=limit)
+    if not runs:
+        return "No agent feedback runs found."
+    tool_issues: list[tuple[str, dict]] = []
+    pipe_issues: list[tuple[str, dict]] = []
+    edit_counts: Counter = Counter()
+    for r in runs:
+        run_dir = Path(r["dir"])
+        for rec in _load(run_dir):
+            if rec.get("event") == "edit":
+                edit_counts[rec.get("action", {}).get("op", "?")] += 1
+        for it in r["issues"]:
+            (tool_issues if it.get("category") == "tools" else pipe_issues).append((r["drawing"], it))
+    sev_rank = {"major": 0, "minor": 1}
+    tool_issues.sort(key=lambda x: sev_rank.get(x[1].get("severity", "minor"), 2))
+    pipe_issues.sort(key=lambda x: sev_rank.get(x[1].get("severity", "minor"), 2))
+
+    lines = [
+        f"=== draw2cad Self-Improvement Triage ({len(runs)} recent runs) ===",
+        f"Tool/API issues: {len(tool_issues)} | Pipeline issues: {len(pipe_issues)} | Manual edits: {sum(edit_counts.values())}",
+    ]
+    if edit_counts:
+        top_edits = ", ".join(f"{op}={n}" for op, n in edit_counts.most_common(6))
+        lines.append(f"Most frequent manual edits: {top_edits}")
+    if tool_issues:
+        lines.append("\nTop Tool & API Shortcomings:")
+        for i, (dwg, it) in enumerate(tool_issues[:10], 1):
+            lines.append(f"  {i}. [{it.get('severity','?')}] ({dwg}) {it.get('problem','')[:140]}")
+            if it.get("suggestion"):
+                lines.append(f"     -> Suggestion: {it['suggestion'][:180]}")
+    if pipe_issues:
+        lines.append("\nTop Pipeline Shortcomings:")
+        for i, (dwg, it) in enumerate(pipe_issues[:10], 1):
+            lines.append(f"  {i}. [{it.get('category','?')}/{it.get('severity','?')}] ({dwg}) {it.get('problem','')[:140]}")
+            if it.get("suggestion"):
+                lines.append(f"     -> Suggestion: {it['suggestion'][:180]}")
+    return "\n".join(lines)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=Path, default=ROOT)
+    ap.add_argument("--triage", action="store_true", help="print prioritized self-improvement triage backlog")
+    ap.add_argument("--limit", type=int, default=10)
     args = ap.parse_args()
-    print("wrote", build_report(args.root))
+    out = build_report(args.root)
+    if args.triage:
+        print(triage_summary(args.root, limit=args.limit))
+        print(f"\nFull report: {out}")
+    else:
+        print("wrote", out)
 
 
 if __name__ == "__main__":

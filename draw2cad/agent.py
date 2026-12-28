@@ -28,12 +28,19 @@ from shapely.ops import unary_union
 
 from draw2cad import ai
 from draw2cad.convert import (Options, Params, Prepared, Result, add_dimensions, add_rooms, analyze_prepared,
-                              prepare, r5)
-from draw2cad.dxf import door_symbol, iter_polygons, plan_to_dxf, window_symbol
-from draw2cad.feedback import FeedbackLog, action_region, pad
+                              build_datum_model, prepare, r5, sync_from_datum, sync_from_scene)
+from draw2cad.datum import DatumConstraint, DatumModel, FaceRef, Provenance, ZoneDivider, parse_length_mm
+from draw2cad.datum_solver import solve_datum
+from draw2cad.dim_chains import _snap_coord_to_model
+from draw2cad.dxf import (door_frames, door_symbol, garage_door_symbol, iter_polygons, plan_to_dxf,
+                          sliding_door_symbol, window_symbol)
+from draw2cad.feedback import FeedbackLog, action_region, build_report, pad, write_run_report
 from draw2cad.ocr import parse_mm
 from draw2cad.plan import Opening, Wall
 from draw2cad.raster import Page, render_region, render_vectors
+from draw2cad.residual import compute_residual, render_residual_image
+from draw2cad.scene import FIXTURE_KINDS, CollinearConstraint, ScalePrior, Scene
+from draw2cad.solver import snap_segment_to_ink
 
 MODEL = ai.MODEL  # claude-opus-5-5
 VIEW_MAX = 1400  # px, long side of images sent to the model
@@ -42,7 +49,7 @@ MAX_TURNS = 25
 # --- rendering views ------------------------------------------------------------------------------
 
 COLORS = {"wall_ext": (200, 110, 0), "wall_int": (40, 150, 40), "door": (0, 110, 240), "window": (200, 0, 200),
-          "room": (190, 60, 20)}
+          "room": (190, 60, 20), "fixture": (140, 80, 170)}
 
 
 def _grid(img: np.ndarray, x0: float, y0: float, k: float) -> None:
@@ -105,19 +112,61 @@ def render_view(res: Result | None, gray: np.ndarray, region=None, overlay: bool
     return png.tobytes(), caption
 
 
+def render_axes_view(res: Result, gray: np.ndarray, region=None, page: Page | None = None) -> tuple[bytes, str]:
+    """Render named datum axes (X0..Xn, Y0..Ym) color-coded by DOF status over the drawing."""
+    if res.datum is None:
+        build_datum_model(res, extract_chains=False)
+    dm = res.datum
+    assert dm is not None
+    sc = dm.solve_cache or solve_datum(dm)
+    x0, y0, x1, y1 = _crop_box(gray.shape, region)
+    k = min(MAX_ZOOM, VIEW_MAX / max(x1 - x0, y1 - y0))
+    crop = gray[y0:y1, x0:x1]
+    interp = cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC
+    img = cv2.resize(crop, (int(round(crop.shape[1] * k)), int(round(crop.shape[0] * k))), interpolation=interp)
+    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    img = (img.astype(np.float32) * 0.55 + 115).astype(np.uint8)
+    draw_plan(img, res, x0, y0, k, {"wall_ext", "wall_int"})
+    h_img, w_img = img.shape[:2]
+    col_map = {"pinned": (40, 155, 40), "constrained": (40, 155, 40), "image_anchored": (20, 145, 225), "conflict": (35, 35, 230)}
+    for aid, ax in dm.axes.items():
+        st = sc.axis_status.get(aid, "image_anchored")
+        col = col_map.get(st, (20, 145, 225))
+        if ax.orientation == "v":
+            px_x = dm.transform.to_px(ax.pos_mm, 0.0)[0]
+            ix = int(round((px_x - x0) * k))
+            if 0 <= ix < w_img:
+                cv2.line(img, (ix, 0), (ix, h_img), col, 1, cv2.LINE_AA)
+                cv2.putText(img, aid, (ix + 2, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 3)
+                cv2.putText(img, aid, (ix + 2, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+        elif ax.orientation == "h":
+            px_y = dm.transform.to_px(0.0, ax.pos_mm)[1]
+            iy = int(round((px_y - y0) * k))
+            if 0 <= iy < h_img:
+                cv2.line(img, (0, iy), (w_img, iy), col, 1, cv2.LINE_AA)
+                cv2.putText(img, aid, (14, max(16, iy - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 3)
+                cv2.putText(img, aid, (14, max(16, iy - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+    _grid(img, x0, y0, k)
+    ok, png = cv2.imencode(".png", img)
+    caption = (f"datum axes view (green=pinned/constrained, amber=image-anchored, red=conflict; "
+               f"rank {sc.rank_hard}/{sc.total_vars}, remaining DOF={sc.remaining_dof}, {sc.solve_ms:.2f} ms)")
+    return png.tobytes(), caption
+
+
 def draw_plan(img: np.ndarray, res: Result, x0: float, y0: float, k: float, layers: set[str] | None = None) -> None:
     plan = res.plan
-    on = layers or {"wall_ext", "wall_int", "door", "window", "room"}
+    on = layers or {"wall_ext", "wall_int", "door", "window", "room", "fixture"}
 
     def P(p):
         x, y = res.to_px(*p)
         return int(round((x - x0) * k)), int(round((y - y0) * k))
 
     cuts = unary_union([o.cut(plan.wall(o.wall)) for o in plan.openings]) if plan.openings else None
-    for ext, key in ((True, "wall_ext"), (False, "wall_int")):
+    ext_solid = unary_union([w.polygon() for w in plan.walls if w.exterior])
+    inner_solid = unary_union([w.polygon() for w in plan.walls if not w.exterior]).difference(ext_solid)
+    for solid, key in ((ext_solid, "wall_ext"), (inner_solid, "wall_int")):
         if key not in on:
             continue
-        solid = unary_union([w.polygon() for w in plan.walls if w.exterior == ext])
         if cuts is not None:
             solid = solid.difference(cuts)
         layer = img.copy()
@@ -129,17 +178,25 @@ def draw_plan(img: np.ndarray, res: Result, x0: float, y0: float, k: float, laye
     for o in plan.openings:
         w = plan.wall(o.wall)
         if o.kind == "door" and "door" in on:
+            for frame in door_frames(w, o):
+                cv2.polylines(img, [np.array([P(pt) for pt in frame], dtype=np.int32)], True, COLORS["door"], 1)
             h, l, c = door_symbol(w, o)
+            leaf_r_px = max(1, int(round(math.dist(h, l) / res.scale.mean * k)))
             cv2.line(img, P(h), P(l), COLORS["door"], 2)
             a0 = math.degrees(math.atan2(P(l)[1] - P(h)[1], P(l)[0] - P(h)[0]))
             a1 = math.degrees(math.atan2(P(c)[1] - P(h)[1], P(c)[0] - P(h)[0]))
             if (a1 - a0) % 360 > 180:  # always the quarter arc, never the long way round
                 a0, a1 = a1, a0
-            cv2.ellipse(img, P(h), (int(o.width / res.scale.mean * k),) * 2, 0, a0, a0 + (a1 - a0) % 360,
-                        COLORS["door"], 1)
+            cv2.ellipse(img, P(h), (leaf_r_px, leaf_r_px), 0, a0, a0 + (a1 - a0) % 360, COLORS["door"], 1)
         elif o.kind == "window" and "window" in on:
             for p, q in window_symbol(w, o):
                 cv2.line(img, P(p), P(q), COLORS["window"], 2)
+        elif o.kind == "sliding_door" and "door" in on:
+            for p, q in sliding_door_symbol(w, o):
+                cv2.line(img, P(p), P(q), COLORS["door"], 2)
+        elif o.kind == "garage_door" and "door" in on:
+            for p, q in garage_door_symbol(w, o):
+                cv2.line(img, P(p), P(q), COLORS["door"], 2)
     if "ids" in on:
         for w in plan.walls:
             cx, cy = P(((w.a[0] + w.b[0]) / 2, (w.a[1] + w.b[1]) / 2))
@@ -149,6 +206,25 @@ def draw_plan(img: np.ndarray, res: Result, x0: float, y0: float, k: float, laye
             cx, cy = P(o.center(plan.wall(o.wall)))
             cv2.putText(img, o.id, (cx + 3, cy + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 3)
             cv2.putText(img, o.id, (cx + 3, cy + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, COLORS["door"], 1)
+    if "fixture" in on and res.scene is not None and res.scene.fixtures:
+        flayer = img.copy()
+        for fx in res.scene.fixtures.values():
+            poly = fx.outline_polygon()
+            pts = np.array([P(c) for c in poly.exterior.coords], dtype=np.int32)
+            cv2.fillPoly(flayer, [pts], COLORS["fixture"])
+        cv2.addWeighted(flayer, 0.25, img, 0.75, 0, img)
+        for fx in res.scene.fixtures.values():
+            for pl in fx.polylines():
+                pts = np.array([P(c) for c in pl], dtype=np.int32)
+                cv2.polylines(img, [pts], False, COLORS["fixture"], 1)
+            c = fx.outline_polygon().representative_point()
+            cx, cy = P((c.x, c.y))
+            tag = fx.id if "ids" in on else (fx.label or fx.id)
+            if "ids" in on and fx.label:
+                tag = f"{fx.id} {fx.label}"
+            tag = _ascii(tag)
+            cv2.putText(img, tag, (cx - 3 * len(tag), cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 2)
+            cv2.putText(img, tag, (cx - 3 * len(tag), cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, COLORS["fixture"], 1)
     if "room" in on:
         for i, r in enumerate(plan.rooms):
             pts = np.array([P(c) for c in r.polygon])
@@ -196,16 +272,25 @@ def checks(res: Result) -> dict:
         room = {"id": f"R{i}", "name": r.name, "area_m2": round(poly.area / 1e6, 1),
                 "written_area_m2": written or None, "has_door": has_door}
         out["rooms"].append(room)
-        if len(written) > 1 or len(set(names)) > 1 and len(names) >= 2:
+        open_plan_match = len(written) > 1 and abs(poly.area / 1e6 - sum(written)) <= max(0.8, 0.06 * sum(written))
+        if (len(written) > 1 or len(set(names)) > 1 and len(names) >= 2) and not open_plan_match:
             out["problems"].append(f"{room['id']} '{r.name}' looks like several rooms merged "
                                    f"(names {names}, written areas {written}): a wall between them is missing")
-        elif written and abs(poly.area / 1e6 - written[0]) > max(0.6, 0.08 * written[0]):
+        elif len(written) == 1 and abs(poly.area / 1e6 - written[0]) > max(0.6, 0.08 * written[0]):
             out["problems"].append(f"{room['id']} '{r.name}' is {poly.area / 1e6:.1f} m² but the drawing says "
                                    f"{written[0]} m²")
         if not has_door:
             out["problems"].append(f"{room['id']} '{r.name}' has no door or opening")
         if r.name == "RUM":
-            out["problems"].append(f"{room['id']} has no name (no room label found inside it)")
+            explicit_rum = any(
+                w.text.strip().upper().rstrip(".:") == "RUM" and poly.contains(Point(*res.to_mm(*w.center)))
+                for w in res.words
+            ) or any(
+                nm == "RUM" and poly.contains(Point(pt))
+                for pt, nm in res.plan.meta.get("room_names", [])
+            )
+            if not explicit_rum:
+                out["problems"].append(f"{room['id']} has no name (no room label found inside it)")
     used = {i for i, w in enumerate(res.words) for r in plan.rooms
             if Polygon(r.polygon).contains(Point(*res.to_mm(*w.center)))}
     stray = [w.text for i, w in enumerate(res.words) if i not in used and _is_room_word(w.text)
@@ -219,6 +304,24 @@ def checks(res: Result) -> dict:
     nums = sorted({v for w in res.words if (v := parse_mm(w.text)) and v >= 1000})
     if nums:
         out["written_dimensions_mm"] = nums[-12:]
+    if res.solve_report is not None:
+        sr = res.solve_report.to_dict()
+        out["solver"] = {"converged": sr["converged"], "max_node_shift_mm": sr["max_node_shift_mm"],
+                         "contradictions": sr["contradictions"]}
+        for c in res.solve_report.contradictions:
+            if c.message not in out["problems"]:
+                out["problems"].append(f"[solver:{c.kind}] {c.message}")
+    if res.scene is not None and res.plan.walls:
+        rep = compute_residual(res.scene, res, include_masks=False)
+        out["residual"] = rep.to_dict()
+        if rep.phantom_walls:
+            ids = [pw.wall_id for pw in rep.phantom_walls[:6]]
+            out["problems"].append(f"phantom walls over blank paper (low ink support): {ids}")
+        if rep.unexplained_segments:
+            out["problems"].append(
+                f"{len(rep.unexplained_segments)} prominent unexplained linear strokes inside the plan "
+                f"(use view_drawing mode='residual' to inspect red unexplained ink)"
+            )
     if not plan.walls:
         out["problems"].append("no walls recognised")
     return out
@@ -245,6 +348,7 @@ class Session:
     result: Result | None = None
     runs: int = 0
     edits: list[dict] = field(default_factory=list)
+    issues: list[dict] = field(default_factory=list)
     done: dict | None = None
     feedback: FeedbackLog | None = None  # where issue reports and manual fixes are saved
 
@@ -273,16 +377,18 @@ TOOLS = [
     {
         "name": "view_drawing",
         "description": "Look at the input drawing (or part of it), optionally with the current reconstruction "
-                       "drawn over it. Exterior walls blue, interior green, doors orange, windows magenta, rooms "
-                       "outlined with id, name and area in m². The grid shows page pixel coordinates. Zoom in "
-                       "(small region) to check details such as wall ends, door swings, window positions and "
-                       "small text: a small region is enlarged up to 8x; for vector PDFs it is re-rendered "
-                       "from the PDF itself, so fine lines and text are sharp (the caption says which).",
+                       "drawn over it, OR in explain-away residual mode (`mode='residual'`) which shows "
+                       "green = ink explained by walls/openings/fixtures, red = unexplained drawing ink "
+                       "(missed walls/openings/fixtures), blue = phantom walls over blank paper. "
+                       "In overlay mode: exterior walls blue, interior green, doors orange, windows magenta, rooms "
+                       "outlined with id, name and area in m². Zoom in (small region) to check details.",
         "input_schema": {"type": "object", "properties": {
             "region": REGION,
             "overlay": {"type": "boolean", "description": "Draw the current reconstruction over the drawing"},
-            "layers": {"type": "array", "items": {"type": "string", "enum": ["wall_ext", "wall_int", "door", "window", "room", "ids"]},
-                       "description": "Which layers to draw; add 'ids' to label walls and openings with their ids"},
+            "mode": {"type": "string", "enum": ["drawing", "overlay", "residual", "axes"],
+                     "description": "View mode: 'drawing' (raw), 'overlay' (plan on drawing), 'residual' (green/red/blue explain-away diff), or 'axes' (named datum axes X0..Xn, Y0..Ym color-coded by DOF status)"},
+            "layers": {"type": "array", "items": {"type": "string", "enum": ["wall_ext", "wall_int", "door", "window", "room", "fixture", "ids"]},
+                       "description": "Which layers to draw; 'fixture' draws placed fixtures + labels; 'ids' labels walls, openings and fixtures with their ids"},
         }, "additionalProperties": False},
     },
     {
@@ -334,96 +440,167 @@ TOOLS = [
     },
     {
         "name": "edit_plan",
-        "description": "Fix the current reconstruction by hand where the automatic result is wrong and no "
-                       "parameter fixes it. Coordinates are page pixels; sizes are mm. Actions: "
-                       "add_wall {x0,y0,x1,y1 = centreline end points, thickness_mm, exterior}; "
-                       "remove_walls {ids} removes whole walls, or {region} cuts out only the parts of walls "
-                       "inside the region (the rest of a long wall stays); "
-                       "add_opening {kind door|window|opening, x, y = a point on the wall's centreline at the "
-                       "opening's centre, width_mm, swing_x, swing_y = a point on the side the door opens "
-                       "towards (doors)}; remove_openings {ids} or {region}; "
-                       "rename_room {x, y = a point inside the room, name}. Use list_items to get ids. "
-                       "Rooms are recomputed after wall edits. Only add what is actually drawn.",
+        "description": "Edit the parametric scene graph (shared L/T/X wall junctions + 2D constraint solver). "
+                       "All pixel coordinates (x, y, x0, y0, target_px, delta_px) are PAGE PIXELS (x right, y DOWN). "
+                       "Sizes (thickness_mm, width_mm, length_mm, depth_mm, mm) are millimetres. "
+                       "Exterior footprint recomputes automatically from the SceneGraph after edits. Actions: "
+                       "add_wall {x0,y0,x1,y1, thickness_mm, exterior, snap_to_ink=true, snap_radius_px=4, orthogonal} "
+                       "(preserves orthogonality for H/V inputs; reports both page px and CAD mm); "
+                       "modify_wall {id, exterior, thickness_mm, x0,y0,x1,y1} (updates properties/endpoints in place without dropping openings); "
+                       "merge_walls {ids} (merges connected collinear wall segments into one wall, preserving openings); "
+                       "move_wall {id, target_px OR delta_px (page px: +right/+down) OR delta_mm (CAD Y-up: +right/+UP)} "
+                       "(slides T-junctions cleanly along host walls without kinking); "
+                       "remove_walls {ids} or {region} (cuts only inside region, auto-merges leftover degree-2 collinear walls, reports deleted openings); "
+                       "add_opening {kind door|sliding_door|window|garage_door|opening, x, y, wall_id, width_mm OR module "
+                       "(e.g. 'ID-9M', 'YD-10M', '10/15', '30/21', 'SKJUTGLASPARTI-30M'), "
+                       "hinge_x, hinge_y (page px on the hinge jamb of a door!), swing_x, swing_y (page px on swing side), "
+                       "hinge_at_start, frame_width_mm}; "
+                       "modify_opening {id, kind, width_mm OR module, x, y, hinge_x, hinge_y, swing_x, swing_y, hinge_at_start, frame_width_mm} (updates in place); "
+                       "remove_openings {ids} or {region}; "
+                       "place_fixture {kind wardrobe_row|counter|appliance_row|stair|chimney|sanitary, "
+                       "wall_id (pass ONLY to snap flush to a wall; omit for freestanding centered at x,y), "
+                       "x, y (center in page px for freestanding, or anchor near wall), side_x, side_y (optional; defaults to side of x,y), "
+                       "length_mm, depth_mm, count, label, angle_deg (screen CW degrees: 0=horizontal, 90=vertical)} "
+                       "(visible on overlay 'fixture' layer, returns page-px bbox [x0,y0,x1,y1]); "
+                       "remove_fixtures {ids} or {region}; "
+                       "add_constraint {kind distance|room_area|collinear|flush|scale, wall_a, face_a, wall_b, face_b, face, "
+                       "mm, x, y, area_m2, scale_mm_per_px, lock} (face = center|min|max|outer|inner; 'flush' aligns wall_b.<face> flush with wall_a.<face> across thickness steps; runs solver); "
+                       "move_axis {id, target_px OR delta_px OR delta_mm} (moves a datum axis & all connected walls/rooms in <1 ms); "
+                       "merge_axes {keep_id, drop_id} (collapses duplicate/quantized datum axes); "
+                       "split_axis {id, wall_ids} (detaches walls onto a fresh parallel axis); "
+                       "add_dim_chain {orientation ('v' for X dims, 'h' for Y dims), stops (list of axis IDs, [wall_id, face], or page-px coords), "
+                       "values_mm (numbers or metric/imperial strings), priority ('hard'|'soft'|'reference')}; "
+                       "add_divider {x0, y0, x1, y1} (virtual open-plan zone divider, no wall drawn); "
+                       "explain_conflict {} (returns minimal conflicting hard constraints and suggested drop); "
+                       "rename_room {x, y, name}. Rooms and constraints re-solve automatically.",
         "input_schema": {"type": "object", "properties": {"actions": {"type": "array", "items": {
             "type": "object", "properties": {
-                "op": {"type": "string", "enum": ["add_wall", "remove_walls", "add_opening", "remove_openings", "rename_room"]},
+                "op": {"type": "string", "enum": [
+                    "add_wall", "modify_wall", "merge_walls", "move_wall", "remove_walls",
+                    "add_opening", "modify_opening", "remove_openings",
+                    "place_fixture", "remove_fixtures",
+                    "add_constraint", "rename_room",
+                    "move_axis", "merge_axes", "split_axis", "add_dim_chain", "add_divider", "explain_conflict",
+                ]},
+                "id": {"type": "string"},
+                "keep_id": {"type": "string"}, "drop_id": {"type": "string"},
+                "wall_ids": {"type": "array", "items": {"type": "string"}},
+                "orientation": {"type": "string", "enum": ["v", "h"]},
+                "stops": {"type": "array", "items": {}},
+                "values_mm": {"type": "array", "items": {}},
+                "priority": {"type": "string", "enum": ["hard", "soft", "reference"]},
                 "x0": {"type": "number"}, "y0": {"type": "number"}, "x1": {"type": "number"}, "y1": {"type": "number"},
                 "x": {"type": "number"}, "y": {"type": "number"}, "thickness_mm": {"type": "number"},
-                "exterior": {"type": "boolean"}, "region": REGION,
+                "exterior": {"type": "boolean"}, "snap_to_ink": {"type": "boolean"},
+                "snap_radius_px": {"type": "number"}, "orthogonal": {"type": "boolean"},
+                "delta_mm": {"type": "number"}, "delta_px": {"type": "number"}, "target_px": {"type": "number"},
+                "region": REGION,
                 "ids": {"type": "array", "items": {"type": "string"}},
-                "kind": {"type": "string", "enum": ["door", "window", "opening"]}, "width_mm": {"type": "number"},
-                "swing_x": {"type": "number"}, "swing_y": {"type": "number"}, "name": {"type": "string"},
+                "kind": {"type": "string"}, "width_mm": {"type": "number"}, "module": {"type": "string"},
+                "hinge_x": {"type": "number"}, "hinge_y": {"type": "number"},
+                "swing_x": {"type": "number"}, "swing_y": {"type": "number"},
+                "hinge_at_start": {"type": "boolean"}, "frame_width_mm": {"type": "number"},
+                "name": {"type": "string"},
+                "wall_id": {"type": "string"}, "attach_to_wall": {"type": "boolean"},
+                "side_x": {"type": "number"}, "side_y": {"type": "number"},
+                "length_mm": {"type": "number"}, "depth_mm": {"type": "number"}, "count": {"type": "integer"},
+                "label": {"type": "string"}, "angle_deg": {"type": "number"},
+                "wall_a": {"type": "string"}, "face_a": {"type": "string"},
+                "wall_b": {"type": "string"}, "face_b": {"type": "string"}, "face": {"type": "string"},
+                "mm": {"type": "number"}, "area_m2": {"type": "number"},
+                "scale_mm_per_px": {"type": "number"}, "lock": {"type": "boolean"},
             }, "required": ["op"], "additionalProperties": False}}},
             "required": ["actions"], "additionalProperties": False},
     },
     {
         "name": "list_items",
-        "description": "List the current walls, openings or rooms with their ids and page-pixel coordinates "
-                       "(optionally only those inside a region), to target edits precisely.",
+        "description": "List the current walls, openings, rooms, fixtures or constraints with their ids and coordinates "
+                       "(optionally only those inside a region), to target edits and constraints precisely.",
         "input_schema": {"type": "object", "properties": {
-            "kind": {"type": "string", "enum": ["walls", "openings", "rooms"]}, "region": REGION},
+            "kind": {"type": "string", "enum": ["walls", "openings", "rooms", "fixtures", "constraints", "axes"]}, "region": REGION},
             "required": ["kind"], "additionalProperties": False},
     },
     {
         "name": "report_issue",
-        "description": "Report a shortcoming of the conversion pipeline or of these tools, for the developers "
-                       "who improve them. A crop of the drawing and of the current result around `region` is "
-                       "saved with the report. Report each distinct kind of problem once, with a tight region "
-                       "around a clear example, before you work around it. Be concrete: what the tool produced, "
-                       "what the drawing shows, and what the tool would need to do or know to get it right.",
+        "description": "Report a shortcoming of the conversion pipeline OR of the MCP API and agent tools "
+                       "directly to the development team who builds them. Use category='tools' whenever a "
+                       "tool, parameter, edit action, constraint, view mode, coordinate convention, or error "
+                       "message is missing, awkward, imprecise, or forces a workaround — and suggest how the "
+                       "API/tool should be redesigned or extended. For pipeline bugs (walls/doors/scale/OCR), "
+                       "include a tight `region` so before/after crops are saved with the report.",
         "input_schema": {"type": "object", "properties": {
-            "category": {"type": "string", "enum": ["scale", "walls", "exterior", "openings", "rooms", "text",
-                                                     "vector_pdf", "tools", "other"],
-                         "description": "Pipeline area; 'tools' = these agent tools/views themselves"},
+            "category": {"type": "string", "enum": ["tools", "scale", "walls", "exterior", "openings", "rooms", "text",
+                                                     "vector_pdf", "other"],
+                         "description": "'tools' = shortcomings or feature gaps in these MCP tools/API/views; other values = pipeline areas"},
             "region": REGION,
-            "problem": {"type": "string", "description": "What went wrong, as observed"},
-            "expected": {"type": "string", "description": "What the drawing actually shows / correct result"},
-            "suggestion": {"type": "string", "description": "How the tool could be improved to get this right"},
+            "problem": {"type": "string", "description": "What went wrong or what tool/API shortcoming you hit"},
+            "expected": {"type": "string", "description": "What the drawing shows, or the ideal tool/API behavior"},
+            "suggestion": {"type": "string", "description": "Concrete suggestion for the dev team on how to improve the tool, API, or pipeline"},
             "severity": {"type": "string", "enum": ["minor", "major"]},
         }, "required": ["category", "problem", "expected", "suggestion", "severity"], "additionalProperties": False},
     },
     {
         "name": "finish",
         "description": "Stop: the reconstruction is as good as you can get it. Give an honest quality rating, "
-                       "a short summary for the user of what was done and what is still wrong, and feedback "
-                       "for the developers on the tools.",
+                       "a short summary for the user of what was done and what is still wrong, and a detailed "
+                       "report back to the development team behind the draw2cad API and tools.",
         "input_schema": {"type": "object", "properties": {
             "quality": {"type": "string", "enum": ["good", "acceptable", "poor"]},
             "summary": {"type": "string"},
-            "tool_feedback": {"type": "string", "description": "For the developers: which automatic steps failed "
-                              "on this drawing and why, which manual fixes you had to make, and which tools, "
-                              "parameters or views were missing or awkward. Prioritise what would help most."}},
+            "tool_feedback": {"type": "string", "description": "Structured report back to the API & tools development team covering: "
+                              "(1) Tool & API shortcomings you encountered (missing edit ops, awkward parameters/coordinates, "
+                              "imprecise snapping, missing inspection views or metadata, unhelpful error messages); "
+                              "(2) Concrete suggestions for new or improved tools/parameters that would have made this run "
+                              "faster and more accurate; "
+                              "(3) Pipeline shortcomings (what automatic conversion missed or got wrong and why). "
+                              "Prioritise the highest-impact improvements."}},
             "required": ["quality", "summary", "tool_feedback"], "additionalProperties": False},
     },
 ]
 
 SYSTEM = """You turn scanned or printed architectural drawings (mostly Swedish house plans) into accurate CAD.
-A conversion pipeline does the measuring; you are the architect who checks its work and steers it.
+A conversion pipeline builds a connected parametric SceneGraph (shared L/T/X wall junctions + 2D constraint
+solver); you are the architect who audits its work and refines it.
 
 Work like this:
-1. Look at the whole drawing first (view_drawing without overlay). Note what kind of drawing it is, which
+1. Look at the whole drawing first (view_drawing mode='drawing'). Note what kind of drawing it is, which
    part of the sheet is the plan you should convert (ignore legends, title blocks, sections, detail
    drawings; if there are several floor plans, convert the main/first one unless the sheet clearly has one),
-   how walls are drawn (filled, outlined, hatched, grey), the scale note, written dimensions, room names
-   and written room areas.
-2. Run the conversion. Then compare: view the overlay of the whole plan, then zoom in on anything the
-   checks flag and on every area you have doubts about. The checks compare room areas with the areas
-   written in the rooms, find merged rooms, rooms without doors and room labels outside all rooms.
-3. Fix the cause with parameters when the error is systematic (wrong region, furniture or stairs taken
-   as walls, thin walls missed, wrong pen in a vector PDF), and re-run. Typical moves: set region to the
-   plan; for a vector PDF look at list_pens/view_pens and set wall_pens; drop a cue that creates junk; raise
-   min_wall_mm to remove furniture.
-4. When the remaining errors are local (a missing wall stub, a wardrobe that should be a partition wall, a
-   false window, a door on the wrong side), fix them with edit_plan, then check the overlay again.
-5. Finish when walls, doors, windows and rooms match the drawing, or when further work would only be
-   guessing. Never invent geometry that is not drawn; never change the scale without a measured reason.
+   how walls are drawn (filled, outlined, hatched, grey), the scale note, written dimensions, door/window
+   module codes (ID-9M, YD-10M, 10/15, SKJUTGLASPARTI-30M), room names and written room areas.
+2. Run the conversion. Inspect both the overlay AND the explain-away diff (view_drawing mode='residual'):
+   - Green = ink explained by walls, openings and fixtures;
+   - Red = unexplained drawing ink (missed interior walls, missed doors/windows, unplaced fixtures);
+   - Blue = phantom walls over blank paper.
+   Also check the solver contradictions (written dimension or room-area mismatches, merged rooms, rooms
+   without doors, phantom walls).
+3. Fix systematic errors with run_conversion parameters first (region, wall_pens for vector PDFs, cues,
+   min_wall_mm).
+4. Fix remaining local issues semantically with edit_plan on the parametric scene graph:
+   - Use add_wall (auto-snaps to junctions and local ink) for red unexplained partition lines;
+   - Use add_opening / modify_opening with Swedish module codes (e.g. module='ID-9M', '10/15', '30/21',
+     'SKJUTGLASPARTI-30M'); for EVERY door, always verify BOTH the hinge jamb (pass hinge_x, hinge_y on
+     the hinge side) AND the swing side (swing_x, swing_y) against the original drawing;
+   - Use place_fixture (wardrobe_row, counter, appliance_row, stair, chimney, sanitary) to explain away
+     non-wall ink (such as G wardrobes, K/F/U/M banks, 600 mm kitchen counters);
+   - Use add_constraint (distance, room_area, collinear, flush, scale) to lock printed dimensions, align
+     stepped exterior wall thickness transitions flush on their outer face, and pull connected walls into
+     exact millimeter alignment automatically.
+5. Finish when walls, doors, windows, rooms and residuals match the drawing, or when further work would only
+   be guessing. Never invent geometry that is not drawn; never change the scale without a measured reason.
 
-You are also the pipeline's test pilot. Its developers improve the tools from your reports: whenever you
-see the automatic conversion get something wrong (a missed or false wall, a wrong door, a window that is
-not there, a merged room, a misread label, a bad scale) or a tool is awkward to use, call report_issue
-with a tight region around a clear example before you work around it: one report per distinct kind of
-problem, not per occurrence. Your manual fixes are logged too, so make each fix a precise edit. When you
-finish, give concrete tool_feedback.
+Report back to the API & tools development team:
+You are also an advisor to the developers building the draw2cad API and the MCP tools you are using.
+- Whenever a tool, parameter, edit action, constraint, view mode, or error message has a shortcoming
+  (missing capability, awkward coordinate/ID workflow, imprecise snapping, slow/missing feedback, or forced
+  workaround), call `report_issue(category='tools', ...)` with the concrete problem and your suggested API
+  or tool improvement. Also call `report_issue` (with a tight `region`) for distinct pipeline bugs.
+- Keep all suggestions **general and reusable** across diverse architectural drawings (different drafting
+  styles, scales, layouts, and CAD exporters) — propose principled geometric/API improvements, never
+  hard-coded workarounds tailored to one specific drawing.
+- When calling `finish`, always write a candid, prioritized `tool_feedback` report for the dev team
+  covering: (1) shortcomings of the tools/API at hand, (2) concrete tool/API enhancements you suggest, and
+  (3) automatic pipeline failures you had to work around.
 
 Be efficient: a handful of conversion runs and targeted zooms is normally enough. Keep your messages short;
 the user sees them as a progress log."""
@@ -434,11 +611,19 @@ def run_tool(session: Session, name: str, args: dict) -> list[dict]:
     page = session.prep.page
     res = session.result
     if name == "view_drawing":
-        overlay = args.get("overlay", False)
-        if overlay and res is None:
+        mode = args.get("mode") or ("overlay" if args.get("overlay", False) else "drawing")
+        if mode in ("overlay", "residual", "axes") and res is None:
             return [{"type": "text", "text": "No conversion yet: call run_conversion first."}]
+        if mode == "residual":
+            if res.scene is None:
+                res.scene = Scene.from_result(res)
+            png, cap = render_residual_image(res.scene, res, args.get("region"))
+            return [{"type": "text", "text": cap}, _image_block(png)]
+        if mode == "axes":
+            png, cap = render_axes_view(res, page.gray, args.get("region"), page=page)
+            return [{"type": "text", "text": cap}, _image_block(png)]
         layers = set(args["layers"]) if args.get("layers") else None
-        png, cap = render_view(res, page.gray, args.get("region"), overlay, layers, page=page)
+        png, cap = render_view(res, page.gray, args.get("region"), mode == "overlay", layers, page=page)
         return [{"type": "text", "text": cap}, _image_block(png)]
 
     if name == "run_conversion":
@@ -520,7 +705,12 @@ def run_tool(session: Session, name: str, args: dict) -> list[dict]:
         before = [render_view(res, page.gray, r, True, page=page)[0] if fb and r else None for r in regions]
         notes = [apply_edit(res, a) for a in args["actions"]]
         session.edits += args["actions"]
-        recompute_rooms(res)
+        has_scene = any(a.get("op") not in DATUM_EDIT_OPS for a in args["actions"])
+        has_datum = any(a.get("op") in DATUM_EDIT_OPS for a in args["actions"])
+        if has_scene and (not has_datum or args["actions"][-1].get("op") not in DATUM_EDIT_OPS):
+            recompute_rooms(res)
+            if res.datum is not None:
+                build_datum_model(res, extract_chains=False)
         if fb:  # every manual fix is evidence of something the pipeline got wrong
             for a, r, b, note in zip(args["actions"], regions, before, notes):
                 rec = {"event": "edit", "action": a, "note": note, "region": r}
@@ -538,17 +728,18 @@ def run_tool(session: Session, name: str, args: dict) -> list[dict]:
         return [{"type": "text", "text": list_items(res, args["kind"], args.get("region"))}]
 
     if name == "report_issue":
+        session.issues.append(dict(args))
         fb = session.feedback
         rec = {"event": "issue", **args}
         if fb is None:
-            return [{"type": "text", "text": "Noted (feedback is not being saved in this session)."}]
+            return [{"type": "text", "text": "Noted for the dev team (feedback file logging is disabled in this session)."}]
         if args.get("region"):
             r = pad(args["region"], 40)
             rec["input_png"] = fb.image(render_view(None, page.gray, r, False, page=page)[0], "issue_drawing")
             if res is not None:
                 rec["result_png"] = fb.image(render_view(res, page.gray, r, True, page=page)[0], "issue_result")
         fb.write(rec)
-        return [{"type": "text", "text": "Reported, with crops of the drawing and the current result. Continue."}]
+        return [{"type": "text", "text": "Reported to the dev team (saved with crops when a region is provided). Continue."}]
 
     if name == "finish":
         session.done = args
@@ -559,6 +750,8 @@ def run_tool(session: Session, name: str, args: dict) -> list[dict]:
             if res is not None:
                 region = session.params.region or _plan_region(res)
                 session.feedback.image(render_view(res, page.gray, region, True, page=page)[0], "final_result")
+            write_run_report(session.feedback.dir)
+            build_report(session.feedback.dir.parent)
         return [{"type": "text", "text": "Finished."}]
     return [{"type": "text", "text": f"Unknown tool {name}"}]
 
@@ -612,76 +805,379 @@ def _cut_wall(plan, wall: Wall, box: Polygon) -> int:
     return len(pieces)
 
 
+DATUM_EDIT_OPS = frozenset({
+    "move_axis", "merge_axes", "split_axis", "add_dim_chain", "add_divider", "explain_conflict",
+})
+
+
+def _ensure_scene(res: Result) -> Scene:
+    if res.scene is None:
+        res.scene = Scene.from_result(res)
+    return res.scene
+
+
+def _fixture_bbox_px(scene: Scene, fx) -> list[int]:
+    poly = fx.outline_polygon()
+    pts = [scene.to_px(x, y) for x, y in poly.exterior.coords]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return [int(round(min(xs))), int(round(min(ys))), int(round(max(xs))), int(round(max(ys)))]
+
+
 def apply_edit(res: Result, a: dict) -> str:
-    plan = res.plan
+    """Apply one semantic/parametric edit to `res.scene` and synchronize `res.plan`."""
+    scene = _ensure_scene(res)
     op = a.get("op")
     try:
         if op == "add_wall":
-            p0 = res.to_mm(a["x0"], a["y0"])
-            p1 = res.to_mm(a["x1"], a["y1"])
-            # Keep walls axis-aligned when they nearly are.
-            if abs(p1[0] - p0[0]) < abs(p1[1] - p0[1]) * 0.05:
-                p1 = (p0[0], p1[1])
-            elif abs(p1[1] - p0[1]) < abs(p1[0] - p0[0]) * 0.05:
-                p1 = (p1[0], p0[1])
-            p0, p1 = (r5(p0[0]), r5(p0[1])), (r5(p1[0]), r5(p1[1]))
-            wid = _new_id("A", (w.id for w in plan.walls))
-            plan.walls.append(Wall(wid, p0, p1, float(a.get("thickness_mm", 95)), bool(a.get("exterior", False))))
-            return f"added wall {wid} {p0}->{p1} mm"
+            p0_px = (float(a["x0"]), float(a["y0"]))
+            p1_px = (float(a["x1"]), float(a["y1"]))
+            thick_mm = float(a.get("thickness_mm", 95))
+            is_hv = abs(p1_px[0] - p0_px[0]) <= 2.0 or abs(p1_px[1] - p0_px[1]) <= 2.0
+            ortho = bool(a.get("orthogonal", is_hv))
+            if ortho:
+                if abs(p1_px[0] - p0_px[0]) <= abs(p1_px[1] - p0_px[1]):
+                    mx = 0.5 * (p0_px[0] + p1_px[0])
+                    p0_px, p1_px = (mx, p0_px[1]), (mx, p1_px[1])
+                else:
+                    my = 0.5 * (p0_px[1] + p1_px[1])
+                    p0_px, p1_px = (p0_px[0], my), (p1_px[0], my)
+            shift_note = ""
+            if a.get("snap_to_ink", True):
+                t_px = thick_mm / max(res.scale.mean, 1e-6)
+                snap_r = max(1, int(round(float(a.get("snap_radius_px", 4.0)))))
+                p0_px, p1_px, shift = snap_segment_to_ink(p0_px, p1_px, res.page.ink, t_px, search_px=snap_r)
+                if abs(shift) >= 0.5:
+                    shift_note = f" (snapped {shift:+.1f} px to ink)"
+            p0 = scene.to_mm(*p0_px)
+            p1 = scene.to_mm(*p1_px)
+            we = scene.add_wall(
+                p0, p1, thick_mm, bool(a.get("exterior", False)),
+                snap_tol=max(120.0, 0.8 * thick_mm), ortho_snap=ortho,
+                obs_px=(p0_px[0], p0_px[1], p1_px[0], p1_px[1]),
+            )
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            wa, wb = scene.wall_pts(we.id)
+            pa_px, pb_px = scene.to_px(*wa), scene.to_px(*wb)
+            return (f"added wall {we.id} page px ({pa_px[0]:.0f},{pa_px[1]:.0f})->({pb_px[0]:.0f},{pb_px[1]:.0f}) "
+                    f"| CAD ({wa[0]:.0f},{wa[1]:.0f})->({wb[0]:.0f},{wb[1]:.0f}) mm{shift_note}")
+
+        if op == "modify_wall":
+            wid = a["id"]
+            p0_mm = scene.to_mm(float(a["x0"]), float(a["y0"])) if ("x0" in a and "y0" in a) else None
+            p1_mm = scene.to_mm(float(a["x1"]), float(a["y1"])) if ("x1" in a and "y1" in a) else None
+            msg = scene.modify_wall(
+                wid,
+                exterior=a.get("exterior"),
+                thickness_mm=a.get("thickness_mm"),
+                p0_mm=p0_mm,
+                p1_mm=p1_mm,
+            )
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            return msg
+
+        if op == "merge_walls":
+            ids = list(a.get("ids") or [])
+            mw = scene.merge_walls(ids)
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            wa, wb = scene.wall_pts(mw.id)
+            pa_px, pb_px = scene.to_px(*wa), scene.to_px(*wb)
+            return (f"merged {ids} into wall {mw.id} ({scene.wall_length(mw.id):.0f} mm, "
+                    f"page px ({pa_px[0]:.0f},{pa_px[1]:.0f})->({pb_px[0]:.0f},{pb_px[1]:.0f}))")
+
+        if op == "move_wall":
+            wid = a["id"]
+            ax = scene.wall_axis(wid) if wid in scene.walls else None
+            if "target_px" in a and a["target_px"] is not None:
+                t_px = float(a["target_px"])
+                target_mm = scene.to_mm(0.0, t_px)[1] if ax == "h" else scene.to_mm(t_px, 0.0)[0]
+                msg = scene.move_wall(wid, target_mm=target_mm)
+            elif "delta_px" in a and a["delta_px"] is not None:
+                d_px = float(a["delta_px"])
+                # Page px is Y-down, CAD is Y-up: +delta_px moves horizontal wall DOWN (-CAD y), vertical wall RIGHT (+CAD x).
+                delta_mm = -d_px * scene.sy if ax == "h" else d_px * scene.sx
+                msg = scene.move_wall(wid, delta_mm=delta_mm)
+            else:
+                msg = scene.move_wall(wid, delta_mm=float(a["delta_mm"]))
+            scene.edited = True
+            sync_from_scene(res, run_solver=True)
+            return msg
+
         if op == "remove_walls":
+            scene.edited = True
             if a.get("ids"):
-                gone = set(a["ids"]) & {w.id for w in plan.walls}
-                plan.walls = [w for w in plan.walls if w.id not in gone]
-                plan.openings = [o for o in plan.openings if o.wall not in gone]
-                return f"removed walls {sorted(gone)}"
-            # Cut out only what lies inside the region; parts of long walls outside it stay.
+                req_ids = set(a["ids"])
+                dropped_ops = sorted(oid for oid, o in scene.openings.items() if o.wall_id in req_ids)
+                gone = [wid for wid in a["ids"] if scene.remove_wall(wid)]
+                sync_from_scene(res, run_solver=False)
+                op_note = f" (also removed hosted openings {dropped_ops})" if dropped_ops else ""
+                return f"removed walls {sorted(gone)}{op_note}"
             box = _mm_box(res, a["region"])
-            hit = [w for w in plan.walls if LineString([w.a, w.b]).intersects(box)]
-            kept = sum(_cut_wall(plan, w, box) for w in hit)
-            return f"cut {len(hit)} walls inside the region ({kept} remaining pieces kept outside it)"
+            ops_before = set(scene.openings)
+            n_hit, n_kept = scene.cut_walls_in_box(box)
+            dropped_ops = sorted(ops_before - set(scene.openings))
+            sync_from_scene(res, run_solver=False)
+            op_note = f"; removed openings {dropped_ops}" if dropped_ops else ""
+            return f"cut {n_hit} walls inside the region ({n_kept} remaining pieces kept outside it){op_note}"
+
         if op == "add_opening":
-            pt = Point(res.to_mm(a["x"], a["y"]))
-            wall = min(plan.walls, key=lambda w: LineString([w.a, w.b]).distance(pt))
-            line = LineString([wall.a, wall.b])
-            if line.distance(pt) > wall.thickness / 2 + 150:
+            if not scene.walls:
+                return "add_opening: no wall available"
+            pt = Point(scene.to_mm(float(a["x"]), float(a["y"])))
+            wid = a.get("wall_id")
+            if wid and wid in scene.walls:
+                wall_id = wid
+            else:
+                wall_id = min(scene.walls, key=lambda k: LineString(scene.wall_pts(k)).distance(pt))
+            w = scene.walls[wall_id]
+            line = LineString(scene.wall_pts(wall_id))
+            if line.distance(pt) > w.thickness / 2 + 150:
                 return "add_opening: no wall at that point (put x, y on a wall's centreline)"
-            offset = line.project(pt)
-            width = float(a.get("width_mm", 910))
-            if offset - width / 2 < -wall.thickness / 2 or offset + width / 2 > wall.length + wall.thickness / 2:
-                return f"add_opening: a {width:.0f} mm opening does not fit on wall {wall.id} at that point"
-            swing = 1
-            if "swing_x" in a and "swing_y" in a:
-                sx, sy = res.to_mm(a["swing_x"], a["swing_y"])
-                ux, uy = wall.direction
-                swing = 1 if (-uy * (sx - wall.a[0]) + ux * (sy - wall.a[1])) >= 0 else -1
-            oid = _new_id("E", (o.id for o in plan.openings))
-            plan.openings.append(Opening(oid, a.get("kind", "door"), wall.id, r5(offset), width, swing=swing))
-            cx, cy = res.to_px(*wall.point_at(offset))
-            return f"added {a.get('kind', 'door')} {oid} on wall {wall.id}, centre at page px ({cx:.0f}, {cy:.0f})"
+            kind = a.get("kind", "door")
+            width_spec = a["module"] if "module" in a and a["module"] else float(a.get("width_mm", 910))
+            swing_pt = scene.to_mm(float(a["swing_x"]), float(a["swing_y"])) if ("swing_x" in a and "swing_y" in a) else None
+            hinge_pt = scene.to_mm(float(a["hinge_x"]), float(a["hinge_y"])) if ("hinge_x" in a and "hinge_y" in a) else None
+            hinge_start = bool(a["hinge_at_start"]) if "hinge_at_start" in a and a["hinge_at_start"] is not None else True
+            fw_mm = float(a["frame_width_mm"]) if "frame_width_mm" in a and a["frame_width_mm"] is not None else 45.0
+            o = scene.add_opening(
+                wall_id, kind, pt_mm=(pt.x, pt.y), width_spec=width_spec,
+                swing_pt_mm=swing_pt, hinge_pt_mm=hinge_pt, hinge_at_start=hinge_start, frame_width_mm=fw_mm,
+            )
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            pw = scene.wall_as_plan_wall(scene.walls[o.wall_id])
+            cx, cy = scene.to_px(*pw.point_at(o.offset_mm))
+            mod = f" [{o.module_code}]" if o.module_code else ""
+            hinge_note = ""
+            if o.kind == "door":
+                h_mm, _, _ = door_symbol(pw, Opening(o.id, o.kind, o.wall_id, o.offset_mm, o.width_mm, o.swing, o.hinge_at_start, o.frame_width_mm))
+                hx, hy = scene.to_px(*h_mm)
+                hinge_note = f", hinge at page px ({hx:.0f}, {hy:.0f})"
+            return f"added {o.kind} {o.id} ({o.width_mm:.0f} mm{mod}) on wall {o.wall_id}, centre at page px ({cx:.0f}, {cy:.0f}){hinge_note}"
+
+        if op == "modify_opening":
+            oid = a["id"]
+            width_spec = a["module"] if ("module" in a and a["module"]) else a.get("width_mm")
+            pt_mm = scene.to_mm(float(a["x"]), float(a["y"])) if ("x" in a and "y" in a) else None
+            swing_pt = scene.to_mm(float(a["swing_x"]), float(a["swing_y"])) if ("swing_x" in a and "swing_y" in a) else None
+            hinge_pt = scene.to_mm(float(a["hinge_x"]), float(a["hinge_y"])) if ("hinge_x" in a and "hinge_y" in a) else None
+            msg = scene.modify_opening(
+                oid,
+                kind=a.get("kind"),
+                width_spec=width_spec,
+                pt_mm=pt_mm,
+                swing_pt_mm=swing_pt,
+                hinge_pt_mm=hinge_pt,
+                hinge_at_start=a.get("hinge_at_start"),
+                frame_width_mm=a.get("frame_width_mm"),
+            )
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            return msg
+
         if op == "remove_openings":
-            before = len(plan.openings)
+            before = len(scene.openings)
             if a.get("ids"):
-                plan.openings = [o for o in plan.openings if o.id not in set(a["ids"])]
+                drop = set(a["ids"])
+                scene.openings = {oid: o for oid, o in scene.openings.items() if oid not in drop}
             else:
                 region = a["region"]
-                plan.openings = [o for o in plan.openings
-                                 if not _inside(region, res.to_px(*o.center(plan.wall(o.wall))))]
-            return f"removed {before - len(plan.openings)} openings"
+                keep = {}
+                for oid, o in scene.openings.items():
+                    if o.wall_id in scene.walls:
+                        pw = scene.wall_as_plan_wall(scene.walls[o.wall_id])
+                        if not _inside(region, scene.to_px(*pw.point_at(o.offset_mm))):
+                            keep[oid] = o
+                scene.openings = keep
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            return f"removed {before - len(scene.openings)} openings"
+
+        if op == "place_fixture":
+            kind = a["kind"]
+            near_mm = scene.to_mm(float(a["x"]), float(a["y"])) if ("x" in a and "y" in a) else None
+            side_mm = scene.to_mm(float(a["side_x"]), float(a["side_y"])) if ("side_x" in a and "side_y" in a) else None
+            # Only snap to a host wall when `wall_id` is explicitly provided (or `attach_to_wall=True`),
+            # preventing freestanding counters/appliances from silently flipping onto a nearby wall.
+            host = a.get("wall_id")
+            if host is None and a.get("attach_to_wall") and near_mm is not None and scene.walls:
+                pt = Point(near_mm)
+                cand = min(scene.walls, key=lambda k: LineString(scene.wall_pts(k)).distance(pt))
+                if LineString(scene.wall_pts(cand)).distance(pt) <= 800.0:
+                    host = cand
+            count = int(a.get("count", 1))
+            length_mm = float(a.get("length_mm", max(600.0, 600.0 * count)))
+            depth_mm = float(a.get("depth_mm", 600.0))
+            # Convert screen clockwise degrees (0=right, 90=down) to CAD counter-clockwise degrees.
+            screen_ang = float(a.get("angle_deg", 0.0))
+            cad_ang = -screen_ang
+            fx = scene.place_fixture(
+                kind, host_wall_id=host, side_pt_mm=side_mm, near_mm=near_mm,
+                length_mm=length_mm, depth_mm=depth_mm, count=count,
+                label=str(a.get("label", "")), angle_deg=cad_ang,
+            )
+            scene.edited = True
+            sync_from_scene(res, run_solver=False)
+            bbox = _fixture_bbox_px(scene, fx)
+            wall_note = f" on {fx.host_wall_id}" if fx.host_wall_id else " (freestanding)"
+            return f"placed {fx.kind} {fx.id} ({fx.length_mm:.0f}x{fx.depth_mm:.0f} mm, count={fx.count}){wall_note}, page px bbox={bbox}"
+
+        if op == "remove_fixtures":
+            before = len(scene.fixtures)
+            if a.get("ids"):
+                drop = set(a["ids"])
+                scene.fixtures = {fid: fx for fid, fx in scene.fixtures.items() if fid not in drop}
+            else:
+                region = a["region"]
+                scene.fixtures = {
+                    fid: fx for fid, fx in scene.fixtures.items()
+                    if not _inside(region, scene.to_px(*fx.outline_polygon().representative_point().coords[0]))
+                }
+            sync_from_scene(res, run_solver=False)
+            return f"removed {before - len(scene.fixtures)} fixtures"
+
+        if op == "add_constraint":
+            ckind = a["kind"]
+            if ckind == "distance":
+                c = scene.add_distance_constraint(
+                    a["wall_a"], a.get("face_a", "center"),
+                    a["wall_b"], a.get("face_b", "center"),
+                    float(a["mm"]), weight=18.0, source="agent",
+                )
+                rep = sync_from_scene(res, run_solver=True)
+                err = rep.distance_errors_mm.get(c.id, 0.0) if rep else 0.0
+                return f"added distance constraint {c.id} = {c.target_mm:.0f} mm (solved residual {err:+.0f} mm)"
+            if ckind == "room_area":
+                pt = scene.to_mm(float(a["x"]), float(a["y"]))
+                c = scene.add_room_area_constraint(pt, float(a["area_m2"]), label=str(a.get("label", "")),
+                                                   weight=8.0, source="agent")
+                rep = sync_from_scene(res, run_solver=True)
+                return f"added room_area constraint {c.id} = {c.target_m2:.1f} m² (contradictions: {len(rep.contradictions) if rep else 0})"
+            if ckind == "collinear":
+                wa, wb = a["wall_a"], a["wall_b"]
+                ax = scene.wall_axis(wa) or scene.wall_axis(wb) or "h"
+                scene.constraints.append(CollinearConstraint(wa, wb, ax, weight=20.0))
+                scene.edited = True
+                sync_from_scene(res, run_solver=True)
+                return f"constrained walls {wa} and {wb} collinear ({ax})"
+            if ckind == "flush":
+                msg = scene.align_wall_faces(a["wall_a"], a["wall_b"], face=a.get("face", "outer"))
+                scene.edited = True
+                sync_from_scene(res, run_solver=True)
+                return msg
+            if ckind == "scale":
+                s = float(a["scale_mm_per_px"])
+                scene.constraints = [c for c in scene.constraints if not isinstance(c, ScalePrior)]
+                scene.constraints.append(ScalePrior(s, s, weight=40.0, source="agent", lock=bool(a.get("lock", True))))
+                scene.sx = scene.sy = s
+                sync_from_scene(res, run_solver=True)
+                return f"set scale constraint to {s:.4f} mm/px"
+            return f"add_constraint: unknown constraint kind {ckind!r}"
+
         if op == "rename_room":
-            pt = res.to_mm(a["x"], a["y"])
-            # Anchored to the point given, so the name survives rooms being recomputed after wall edits.
-            plan.meta.setdefault("room_names", []).append((pt, a["name"].upper()))
-            for r in plan.rooms:
+            pt = scene.to_mm(float(a["x"]), float(a["y"]))
+            nm = a["name"].upper()
+            scene.room_names.append((pt, nm))
+            res.plan.meta.setdefault("room_names", []).append((pt, nm))
+            for r in res.plan.rooms:
                 if Polygon(r.polygon).contains(Point(pt)):
-                    r.name = a["name"].upper()
+                    r.name = nm
                     return f"renamed room to {r.name}"
             return "rename_room: no room at that point yet (the name will apply once one encloses it)"
+
+        # --- Datum-axis & witness dimension-chain parametric operations ---
+        if op in ("move_axis", "merge_axes", "split_axis", "add_dim_chain", "add_divider", "explain_conflict"):
+            dm = res.datum if res.datum is not None else build_datum_model(res, extract_chains=False)
+            if op == "explain_conflict":
+                sc = solve_datum(dm)
+                if not sc.conflicts:
+                    return f"no hard constraint conflicts (rank {sc.rank_hard}/{sc.total_vars}, remaining DOF={sc.remaining_dof})"
+                return " | ".join(cf.message for cf in sc.conflicts)
+            if op == "move_axis":
+                aid = a["id"]
+                if aid not in dm.axes:
+                    return f"move_axis: unknown axis {aid}"
+                ax = dm.axes[aid]
+                old_mm = ax.pos_mm
+                if a.get("target_px") is not None:
+                    t_px = float(a["target_px"])
+                    ax.pos_mm = dm.transform.to_mm(t_px, 0.0)[0] if ax.orientation == "v" else dm.transform.to_mm(0.0, t_px)[1]
+                elif a.get("delta_px") is not None:
+                    d_px = float(a["delta_px"])
+                    ax.pos_mm += (d_px * dm.transform.sx) if ax.orientation == "v" else (-d_px * dm.transform.sy)
+                else:
+                    ax.pos_mm += float(a["delta_mm"])
+                if ax.orientation in ("v", "h"):
+                    ax.evidence_px = dm.transform.to_px(ax.pos_mm, 0.0)[0] if ax.orientation == "v" else dm.transform.to_px(0.0, ax.pos_mm)[1]
+                sync_from_datum(res)
+                sc = dm.solve_cache
+                new_px = dm.transform.to_px(ax.pos_mm, 0.0)[0] if ax.orientation == "v" else dm.transform.to_px(0.0, ax.pos_mm)[1]
+                return (f"moved axis {aid} by {ax.pos_mm - old_mm:+.1f} mm -> CAD {ax.pos_mm:.0f} mm "
+                        f"(page px {new_px:.1f}; rank {sc.rank_hard}/{sc.total_vars}, DOF={sc.remaining_dof}, {sc.solve_ms:.2f} ms)")
+            if op == "merge_axes":
+                msg = dm.merge_axes(a["keep_id"], a["drop_id"])
+                sync_from_datum(res)
+                sc = dm.solve_cache
+                return f"{msg} (now {len(dm.axes)} axes, DOF={sc.remaining_dof})"
+            if op == "split_axis":
+                new_ax = dm.split_axis(a["id"], list(a.get("wall_ids") or []))
+                sync_from_datum(res)
+                return f"split {a['id']} -> created {new_ax.id} at {new_ax.pos_mm:.0f} mm"
+            if op == "add_divider":
+                p0 = dm.transform.to_mm(float(a["x0"]), float(a["y0"]))
+                p1 = dm.transform.to_mm(float(a["x1"]), float(a["y1"]))
+                did = dm.next_id("Z")
+                dm.dividers[did] = ZoneDivider(did, p0, p1, provenance=Provenance("agent"))
+                sync_from_datum(res)
+                return f"added open-plan zone divider {did} ({len(res.plan.rooms)} derived rooms)"
+            if op == "add_dim_chain":
+                orient = a["orientation"]
+                raw_stops = list(a.get("stops") or [])
+                raw_vals = list(a.get("values_mm") or [])
+                vals = [parse_length_mm(v) for v in raw_vals]
+                if len(raw_stops) < 2 or len(vals) != len(raw_stops) - 1 or any(v is None for v in vals):
+                    return "add_dim_chain: stops must have N>=2 entries and values_mm must have N-1 valid lengths"
+                stops: list[FaceRef] = []
+                max_snap = max(45.0, 5.0 * dm.transform.mean_scale)
+                for st in raw_stops:
+                    if isinstance(st, str) and st in dm.axes:
+                        stops.append(FaceRef("axis", st, "center"))
+                    elif isinstance(st, (list, tuple)) and len(st) == 2 and isinstance(st[0], str):
+                        stops.append(FaceRef("wall_face", st[0], str(st[1])))
+                    elif isinstance(st, (int, float)):
+                        c_mm = dm.transform.to_mm(float(st), 0.0)[0] if orient == "v" else dm.transform.to_mm(0.0, float(st))[1]
+                        ref, _ = _snap_coord_to_model(dm, orient, c_mm, max_snap)
+                        if ref is None:
+                            return f"add_dim_chain: could not snap page-px witness {st} to any wall face or axis"
+                        stops.append(ref)
+                    else:
+                        return f"add_dim_chain: unsupported stop format {st!r}"
+                prio = str(a.get("priority", "hard"))
+                cid = dm.next_id("C")
+                dm.constraints[cid] = DatumConstraint(
+                    id=cid, kind="dim_chain" if len(vals) > 1 else "distance",
+                    orientation=orient, priority=prio, stops=stops,
+                    values_mm=[float(v) for v in vals if v is not None],
+                    provenance=Provenance("agent"),
+                )
+                sync_from_datum(res)
+                sc = dm.solve_cache
+                cf_note = f"; CONFLICTS: {[c.message for c in sc.conflicts]}" if sc.conflicts else ""
+                res_mm = sc.constraint_residuals_mm.get(cid, sc.reference_residuals_mm.get(cid, 0.0))
+                return (f"added {prio} dim_chain {cid} = {vals} mm (residual {res_mm:+.2f} mm, "
+                        f"rank {sc.rank_hard}/{sc.total_vars}, DOF={sc.remaining_dof}, {sc.solve_ms:.2f} ms){cf_note}")
     except (KeyError, ValueError) as e:
         return f"{op}: missing or bad argument {e}"
     return f"unknown edit {op}"
 
 
 def recompute_rooms(res: Result) -> None:
+    if res.scene is not None:
+        sync_from_scene(res, run_solver=True)
+        return
     plan = res.plan
     plan.rooms, plan.dims = [], []
     add_rooms(plan, res)
@@ -705,11 +1201,56 @@ def list_items(res: Result, kind: str, region=None) -> str:
                         f"{'exterior' if w.exterior else 'interior'}, {w.length / 1000:.2f} m")
     elif kind == "openings":
         for o in plan.openings:
-            c = o.center(plan.wall(o.wall))
+            w = plan.wall(o.wall)
+            c = o.center(w)
             if region and not _inside(region, res.to_px(*c)):
                 continue
-            rows.append(f"{o.id}: {o.kind} {o.width:.0f} mm on wall {o.wall}, centre {px(c)}"
-                        + (f", swings {'left' if o.swing > 0 else 'right'} of the wall direction" if o.kind == "door" else ""))
+            extra = ""
+            if o.kind == "door":
+                h_mm, _, _ = door_symbol(w, o)
+                extra = f", hinge {px(h_mm)}, swings {'left' if o.swing > 0 else 'right'} of wall direction"
+            rows.append(f"{o.id}: {o.kind} {o.width:.0f} mm on wall {o.wall}, centre {px(c)}{extra}")
+    elif kind == "fixtures":
+        scene = res.scene
+        if scene is not None:
+            for fx in scene.fixtures.values():
+                c = fx.outline_polygon().representative_point()
+                if region and not _inside(region, scene.to_px(c.x, c.y)):
+                    continue
+                bbox = _fixture_bbox_px(scene, fx)
+                lbl = f" '{fx.label}'" if fx.label else ""
+                rows.append(
+                    f"{fx.id}: {fx.kind}{lbl} {fx.length_mm:.0f}x{fx.depth_mm:.0f} mm (count={fx.count}, "
+                    f"angle={-fx.angle_deg:.0f} deg) bbox={bbox}"
+                    + (f" on {fx.host_wall_id}" if fx.host_wall_id else " freestanding")
+                )
+    elif kind == "axes":
+        dm = res.datum if res.datum is not None else build_datum_model(res, extract_chains=False)
+        sc = dm.solve_cache or solve_datum(dm)
+        for aid, ax in sorted(dm.axes.items(), key=lambda kv: (kv[1].orientation, kv[1].pos_mm)):
+            px_val = dm.transform.to_px(ax.pos_mm, 0.0)[0] if ax.orientation == "v" else dm.transform.to_px(0.0, ax.pos_mm)[1]
+            hosted = [w.id for w in dm.walls.values() if w.axis_id == aid]
+            st = sc.axis_status.get(aid, "image_anchored")
+            merges = f", merged {len(ax.merge_shifts_mm)}x" if ax.merge_shifts_mm else ""
+            rows.append(f"{aid} ({ax.orientation}): CAD {ax.pos_mm:.1f} mm, page px {px_val:.1f}, status={st}, walls={hosted}{merges}")
+    elif kind == "constraints":
+        if res.datum is not None and res.datum.constraints:
+            sc = res.datum.solve_cache or solve_datum(res.datum)
+            for cid, dc in res.datum.constraints.items():
+                res_v = sc.constraint_residuals_mm.get(cid, sc.reference_residuals_mm.get(cid, 0.0))
+                stops_txt = " -> ".join(f"{s.target_id}.{s.face}" if s.kind == "wall_face" else s.target_id for s in dc.stops)
+                rows.append(f"{cid} [{dc.priority} {dc.kind}]: {stops_txt} = {dc.values_mm} mm (err {res_v:+.1f} mm)")
+        scene = res.scene
+        if scene is not None:
+            from draw2cad.scene import DistanceConstraint, RoomAreaConstraint
+            for c in scene.constraints:
+                if isinstance(c, DistanceConstraint):
+                    rows.append(f"{c.id}: distance {c.ref_a[0]}.{c.ref_a[1]} <-> {c.ref_b[0]}.{c.ref_b[1]} "
+                                f"= {c.target_mm:.0f} mm ({c.source})")
+                elif isinstance(c, RoomAreaConstraint):
+                    rows.append(f"{c.id}: room_area {c.target_m2:.1f} m² at {px(c.hint_mm)} ({c.source})")
+                elif isinstance(c, ScalePrior):
+                    rows.append(f"scale_prior: ({c.sx:.4f}, {c.sy:.4f}) mm/px lock={c.lock} ({c.source})")
     else:
         for i, r in enumerate(plan.rooms):
             c = Polygon(r.polygon).representative_point()
@@ -793,18 +1334,30 @@ def run_agent(prep: Prepared, on_event: Event | None = None, max_turns: int = MA
     cost = usage["input"] * 4e-6 + usage["output"] * 20e-6 + usage["cache_read"] * 0.2e-6
     if session.feedback:
         session.feedback.write({"event": "usage", "backend": "api", "usage": usage, "cost_usd": round(cost, 2)})
+        write_run_report(session.feedback.dir)
+        build_report(session.feedback.dir.parent)
     emit({"type": "done", "summary": (session.done or {}).get("summary", "Stopped at the turn limit."),
-          "quality": (session.done or {}).get("quality", "unknown"), "usage": usage, "cost_usd": round(cost, 2)})
+          "quality": (session.done or {}).get("quality", "unknown"),
+          "tool_feedback": (session.done or {}).get("tool_feedback"),
+          "issues": list(session.issues),
+          "usage": usage, "cost_usd": round(cost, 2)})
     return session
 
 
 def main() -> None:
+    from draw2cad import agent_agy, agent_cc
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", type=Path)
     ap.add_argument("output", type=Path)
+    ap.add_argument("--backend", choices=["auto", "agy-neon", "agy-neon-xhigh", "claude-code", "api"],
+                    default="auto", help="agent backend (default: auto -> Gemini 4 Neon via agy if available)")
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
     args = ap.parse_args()
-    prep = prepare(args.input.read_bytes(), args.input.name, Options(use_ai=True))
+    backend = args.backend
+    if backend == "auto":
+        backend = "agy-neon" if agent_agy.status()["available"] else ("claude-code" if agent_cc.status()["available"] else "api")
+    prep = prepare(args.input.read_bytes(), args.input.name, Options(use_ai=ai.available()))
 
     def show(e):
         if e["type"] == "say":
@@ -812,11 +1365,22 @@ def main() -> None:
         elif e["type"] == "tool":
             print("  tool:", e["name"], json.dumps(e["input"], ensure_ascii=False)[:200])
         elif e["type"] == "done":
-            print(f"done ({e['quality']}, ~${e['cost_usd']}): {e['summary']}")
+            cost_txt = f", ~${e['cost_usd']}" if e.get("cost_usd") is not None else ""
+            print(f"done ({e['quality']}{cost_txt}): {e['summary']}")
+            if e.get("tool_feedback"):
+                print("\n--- Dev-team tool & API feedback ---\n" + e["tool_feedback"])
 
-    fb = FeedbackLog(args.input.name, "api")
-    s = run_agent(prep, show, args.max_turns, session=Session(prep, feedback=fb))
-    print("feedback saved in", fb.dir)
+    if backend in ("agy-neon", "agy-neon-xhigh"):
+        model = "gemini-4-neon-xhigh" if backend == "agy-neon-xhigh" else agent_agy.DEFAULT_MODEL
+        s = agent_agy.run_agent_agy(prep, show, model=model, drawing=args.input.name)
+        print("feedback saved in", getattr(s, "feedback_dir", None))
+    elif backend == "claude-code":
+        s = agent_cc.run_agent_claude_code(prep, show, drawing=args.input.name)
+        print("feedback saved in", getattr(s, "feedback_dir", None))
+    else:
+        fb = FeedbackLog(args.input.name, "api")
+        s = run_agent(prep, show, args.max_turns, session=Session(prep, feedback=fb))
+        print("feedback saved in", fb.dir)
     plan_to_dxf(s.result.plan, args.output)
     png, _ = render_view(s.result, prep.page.gray, s.params.region or _plan_region(s.result), True)
     args.output.with_suffix(".png").write_bytes(png)
