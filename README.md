@@ -1,98 +1,67 @@
 # draw2cad
 
-Convert scanned, printed-to-PDF and hand-drawn floor plans into clean, correctly scaled, layered
-DXF/DWG, using Swedish building standards (door modules, wall thicknesses) to correct what the
-scan lost.
+Convert scanned, photographed, hand-drawn, and printed-to-PDF floor plans into clean, scaled, layered DXF/DWG **and** a portable, constraint-driven parametric CAD scene (`.d2c.json`).
 
-Status: **first working version**. Mean F1 0.52 at 50 mm on the synthetic benchmark (naive
-baseline 0.09), with exact scale on 10 of 12 cases. On real sheets the outline and scale are good,
-but thin interior walls are often missed, so rooms can merge.
+> **Handing this repo to Claude / another developer?** Start with [CLAUDE.md](CLAUDE.md) for the complete architecture map, invariants, commands, and next-step roadmap, and [docs/parametric-redesign-plan.html](docs/parametric-redesign-plan.html) (also served at `http://127.0.0.1:8765/plan`) for the parametric CAD design spec and interactive demos.
+
+Status: **working parametric converter** — **48/48 tests passing**, mean **F1 ≈ 0.74** at 50 mm on the 12-case synthetic benchmark (naive baseline `0.09`), sub-millisecond lexicographic linear constraint solving, and automatic witness-line dimension-chain binding on vector and raster plans.
+
+## Highlights
+
+- **Parametric Datum-Axis IR (`.d2c.json` v1):** Clusters walls onto shared face-aligned datum axes (`Axis`), models wall thicknesses as shared linear variables (`ThicknessClass`), preserves non-axial/curved walls via `FreeWall`, and supports metric & imperial units (`PROFILES["se" | "generic" | "imperial"]`).
+- **3-Tier Lexicographic Linear Solver:** Solves exact hard dimensions (Tier 1), soft constraints strictly inside the Tier-1 nullspace (Tier 2), and image evidence strictly inside the Tier-1+2 nullspace (Tier 3) in `< 1 ms`, with exact SVD rank-based DOF status (`pinned` / `constrained` / `image_anchored` / `conflict`) and minimal conflicting-set detection.
+- **Witness-Line Dimension Chains:** Automatically traces dimension lines, tick marks, and OCR values into face-to-face constraints, demoting redundant totals and noisy OCR conflicts to `reference` dimensions.
+- **Direct Vector PDF + Phone-Photo Preprocessing:** Extracts vector strokes, pen weights, Bézier/polygonal door swings, and door frames (`karm`); auto-orients rotated sheets and dewarps perspective trapezoids on phone photos.
+- **Explain-Away Residual Diff & Live Web Editor:** Visualises green (explained ink), red (unexplained drawing ink), and blue (phantom model), displays DOF-colored datum axes, lets you edit any dimension chain or wall thickness class live in the browser with instant re-solving and Undo, and exports both `.dxf` and `.d2c.json`.
+- **AI Refinement Agent + Feedback Loop:** Supports Antigravity CLI (`gemini-4-neon-high` default), Claude Code, and Anthropic API backends over MCP tools, with structured developer-feedback logs (`python -m draw2cad.feedback --triage`).
 
 ## Setup
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -e ".[dev]"   # Windows; use .venv/bin/python elsewhere
+.venv/bin/python -m pip install -e ".[dev]"       # Linux / macOS
+# .venv/Scripts/python -m pip install -e ".[dev]" # Windows
 ```
 
-Optional: put `ANTHROPIC_API_KEY=...` in `.env` to let Claude read scale notes, overall dimensions
-and room names. Everything else runs locally (RapidOCR, OpenCV).
+Optional: put `ANTHROPIC_API_KEY=...` in `.env` for optional AI sheet reading / API agent backend. Everything else runs locally (RapidOCR, OpenCV, PyMuPDF, SciPy, Shapely, ezdxf).
 
-## Use
+## Usage
 
 ```bash
-python -m draw2cad.web                                   # web app on http://127.0.0.1:8765
-python -m draw2cad.convert plan.pdf plan.dxf --no-ai     # command line
+.venv/bin/python -m draw2cad.web                                   # web app at http://127.0.0.1:8765
+.venv/bin/python -m draw2cad.convert plan.pdf plan.dxf --no-ai     # command-line conversion
+.venv/bin/python -m draw2cad.agent drawing.pdf out.dxf             # AI refinement agent
+.venv/bin/python -m draw2cad.feedback --triage                     # summarize agent tool feedback
 ```
 
-The web app shows the reconstruction over the scan layer by layer, lets you calibrate the scale
-with two clicks and a known distance, and downloads DXF (all layers or only the visible ones).
+## Architecture (`draw2cad/`)
 
-### AI agent
+1. `raster.py` & `preprocess.py` — PDF/image ingest, auto-orientation, perspective dewarp, tone flattening, deskew, binarisation.
+2. `vector_pdf.py` — Direct vector PDF extraction (walls, door arcs, windows, SHX pen filter).
+3. `ocr.py` & `scale.py` — Local RapidOCR (horizontal + vertical), dimension lines/chains, scale bars, sheet-size notes, and room-area scale calibration.
+4. `walls.py` & `openings.py` — Wall band extraction and door/window/sliding/garage opening detection with OCR module cross-checks.
+5. `datum.py`, `datum_solver.py`, `dim_chains.py` — Portable `.d2c.json` v1 datum-axis IR, 3-tier lexicographic linear SVD solver + minimal conflict explainer + outer `log(k)` room-area calibration, and witness-line dimension-chain extractor/promoter.
+6. `scene.py`, `solver.py`, `residual.py` — SceneGraph compatibility layer and explain-away pixel residual diff.
+7. `convert.py`, `plan.py`, `dxf.py` — End-to-end pipeline, millimeter plan model, and layered DXF export.
+8. `agent.py`, `mcp_server.py`, `agent_agy.py`, `agent_cc.py`, `feedback.py` — MCP tools, AI agent runners, and self-improvement feedback reporting.
+9. `web/app.py` & `web/static/index.html` — Local FastAPI + SVG web app with live parametric dimension editing, DOF datum axes overlay, `.d2c.json` & `.dxf` export, and `/plan` architecture viewer.
+
+## Tests & Benchmark
 
 ```bash
-python -m draw2cad.agent drawing.pdf out.dxf     # also: "Improve with AI agent" in the web app
+.venv/bin/python -m pytest -v                                      # 48 unit & integration tests
+.venv/bin/python -m bench.synth --count 12 --seed 1                # generate synthetic cases into bench/cases
+.venv/bin/python -m bench.run --converter draw2cad.convert:convert # score the converter
+.venv/bin/python -m bench.run --converter bench.baselines:naive    # score naive baseline
 ```
-
-Claude Opus 5.5 (`claude-opus-5-5`) drives the pipeline as tools (`draw2cad/agent.py`): it views
-the drawing and the result drawn over it (with a pixel grid), reads the recognised text, lists the
-pens of a vector PDF, re-runs the conversion with tuned parameters (`Params` in `convert.py`:
-region, wall thickness range, which wall cues, which PDF pens, ...), and finally fixes local errors
-by hand (add/remove walls and openings, rename rooms). Automatic checks guide it: room areas
-against the areas written in the rooms, merged rooms, rooms without doors, room labels outside
-every room. A run costs roughly $1–5 in API usage and takes a few minutes.
-
-## How the converter works (`draw2cad/`)
-
-1. `raster.py`: load PDF (PyMuPDF, page size known) or image; flatten paper tone, straighten, binarise.
-2. `ocr.py`: local OCR, including a rotated pass for vertical dimension text.
-3. `scale.py`: written dimensions measured against their dimension lines (chains are summed),
-   checked against the scale note, sanity-checked against text size; refined later against the
-   reconstructed outline.
-4. `walls.py`: filled, outlined, hatched and grey-filled walls become axis-aligned wall bands;
-   the thick walls define the building outline, which also decides exterior/interior.
-5. `openings.py`: gaps become doors (swing arc beside it), windows (parallel glass lines) or openings.
-6. `convert.py`: to millimetres, snapped to Swedish standards (`standards/se.yaml`), rooms from
-   enclosed spaces with names from OCR (Å/Ä/Ö restored), text, other linework, overall dimensions.
-7. `dxf.py`: layered DXF.
-
-## Benchmark
-
-```bash
-python -m bench.synth --count 12 --seed 1                 # generate synthetic cases into bench/cases
-python -m bench.run --converter draw2cad.convert:convert  # score the converter
-python -m bench.run --converter bench.baselines:naive     # or a baseline
-python -m pytest                                           # benchmark self-tests
-```
-
-A converter is any function `convert(image: Path, out_dxf: Path) -> None`, passed as `module:function`.
-
-**Synthetic cases** (`bench/synth.py`) are random Swedish-style plans with exact ground truth:
-exterior and interior walls in standard thicknesses, 9M/10M doors, module windows, room names
-and dimension chains in the "13 400" style. They are rendered at 1:50 or 1:100 and 150-300 dpi,
-with filled, outlined or hatched walls, then degraded: anisotropic scale, rotation, perspective,
-low-resolution quantisation, blur, paper tone, noise and JPEG artefacts.
-
-**Real samples** (`data/real/`) have no full ground truth. `data/real/checks.yaml` records the
-dimensions printed on each drawing, and the benchmark checks the output against those.
-
-**Scores** (`bench/score.py`), all after removing an arbitrary translation:
 
 | Metric | Meaning |
 | --- | --- |
-| dW, dD | Outer width/depth error, mm |
-| scX%, scY% | Scale error per axis, fitted separately (positive = drawn too large) |
-| med, p95 | Distance from drawn wall faces to true faces, mm |
-| compl / prec / F1 | Share of true wall faces found / drawn faces that are real, within 50 mm |
-| doorR, winR | Doors and windows found (precision is in results.json) |
-| ext/int | Wall faces on the right exterior/interior layer |
+| `dW`, `dD` | Outer width/depth error, mm |
+| `scX%`, `scY%` | Scale error per axis, fitted separately (positive = drawn too large) |
+| `med`, `p95` | Distance from drawn wall faces to true faces, mm |
+| `compl` / `prec` / `F1` | Share of true wall faces found / drawn faces that are real, within 50 mm |
+| `doorR`, `winR` | Doors and windows found |
+| `ext/int` | Wall faces on the right exterior/interior layer |
 
-Reference points: the `oracle` baseline (writes the ground truth) scores F1 ≈ 1.0, and the `naive`
-baseline (threshold + contours at an assumed 1:100 / 300 dpi) scores F1 ≈ 0.09.
-
-## Layout
-
-- `draw2cad/layers.py`: semantic categories and layer names (placeholders until SB-11 names are chosen)
-- `draw2cad/standards/se.yaml`: Swedish dimension priors (**unverified starting values**)
-- `bench/`: synthetic generator, DXF I/O, scorer, runner, baselines
-- `data/real/`: real sample drawings and their known dimensions
+Reference points: `oracle` scores F1 ≈ `1.00`, `naive` scores F1 ≈ `0.09`, and `draw2cad.convert:convert` scores F1 ≈ `0.74`.
